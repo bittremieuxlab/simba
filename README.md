@@ -187,6 +187,10 @@ To select the checkpoint:
 python tools/select_checkpoint.py /path/to/checkpoints/val_metrics/val_metrics.tsv
 ```
 
+The rest of the paper's results are reproduced in [bittremieuxlab/simba-paper](https://github.com/bittremieuxlab/simba-paper):
+the ablation models, the evaluation and the analog-discovery benchmark, the retraining of the tools SIMBA is compared
+with, the figures and the drug-metabolite application.
+
 ---
 
 ### Step 3: Testing
