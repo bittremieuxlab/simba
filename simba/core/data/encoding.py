@@ -42,7 +42,8 @@ def encode_ion_activation(ion_activation: str):
     Returns:
         list: One-hot encoded vector
     """
-    return [1 if ion_activation == ia else 0 for ia in ION_ACTIVATION]
+    value = str(ion_activation).strip().upper()
+    return [1 if value == ia else 0 for ia in ION_ACTIVATION]
 
 
 def encode_ionization_method(ionization_method: str):
@@ -54,7 +55,8 @@ def encode_ionization_method(ionization_method: str):
     Returns:
         list: One-hot encoded vector
     """
-    return [1 if ionization_method == im else 0 for im in IONIZATION_METHODS]
+    value = str(ionization_method).strip().upper()
+    return [1 if value == im else 0 for im in IONIZATION_METHODS]
 
 
 class OneHotEncoding:

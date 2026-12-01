@@ -149,12 +149,17 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         # Output shape remains (batch_size, self.d_model)
         # ============================================================
         features = []
+        
+        
 
         # precursor_mass is always included
         precursor_mass = kwargs["precursor_mass"].float().to(device).view(batch_size, 1)
         precursor_mass = torch.nan_to_num(
             precursor_mass, nan=0.0, posinf=0.0, neginf=0.0
         )
+        #normalization
+        precursor_mass= precursor_mass/1000
+        
         features.append(precursor_mass)
 
         if self.use_ion_mode:
@@ -197,6 +202,7 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         if self.use_ce:
             ce = kwargs["ce"].float().to(device).view(batch_size, 1)
             ce = torch.nan_to_num(ce, nan=0.0, posinf=0.0, neginf=0.0)
+            ce =ce/100
             features.append(ce)
 
         if self.use_ion_activation:
