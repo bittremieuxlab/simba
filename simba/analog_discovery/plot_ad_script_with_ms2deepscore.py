@@ -30,8 +30,7 @@ SIMBA_JSON = (
 )
 
 OUTPUT_PLOT = (
-    f"norm_mces_distance_ground_truth_simba_modified_cosine_"
-    f"ms2deepscore_tf{sufix}.png"
+    f"norm_mces_distance_ground_truth_simba_modified_cosine_ms2deepscore_tf{sufix}.png"
 )
 
 SIMBA_SOURCE = "pickle"
@@ -39,8 +38,7 @@ VALID_SIMBA_SOURCES = {"pickle", "json"}
 
 if SIMBA_SOURCE not in VALID_SIMBA_SOURCES:
     raise ValueError(
-        f"Invalid SIMBA_SOURCE={SIMBA_SOURCE!r}. "
-        f"Expected one of {VALID_SIMBA_SOURCES}."
+        f"Invalid SIMBA_SOURCE={SIMBA_SOURCE!r}. Expected one of {VALID_SIMBA_SOURCES}."
     )
 
 SIMBA_REPOSITORY_ROOT = "/home/spiedrahita/simba"
@@ -203,7 +201,7 @@ def load_json_norm_mces_distances(json_file):
     if not os.path.exists(json_file):
         raise FileNotFoundError(f"JSON file not found: {json_file}")
 
-    with open(json_file, "r", encoding="utf-8") as file:
+    with open(json_file, encoding="utf-8") as file:
         json_data = json.load(file)
 
     if not isinstance(json_data, list):
@@ -276,9 +274,7 @@ def load_method_values(method_label, source_config):
     if source_type == "json":
         return load_json_norm_mces_distances(source_file)
 
-    raise ValueError(
-        f"Unsupported source type {source_type!r} for {method_label!r}."
-    )
+    raise ValueError(f"Unsupported source type {source_type!r} for {method_label!r}.")
 
 
 # =============================================================================
@@ -291,8 +287,8 @@ plot_labels = []
 for method_label, source_config in method_sources.items():
     try:
         values = load_method_values(method_label, source_config)
-        if method_label.startswith('Best MCES match'):
-            values= [v for v in values if v < 1]
+        if method_label.startswith("Best MCES match"):
+            values = [v for v in values if v < 1]
     except (
         FileNotFoundError,
         KeyError,
@@ -310,10 +306,7 @@ for method_label, source_config in method_sources.items():
     plot_data.append(values)
     plot_labels.append(method_label)
 
-    print(
-        f"Loaded {method_label}: n={len(values)}, "
-        f"median={np.median(values):.4f}"
-    )
+    print(f"Loaded {method_label}: n={len(values)}, median={np.median(values):.4f}")
 
 if len(plot_data) == 0:
     raise ValueError("No valid normalized MCES distances were found.")
@@ -342,7 +335,6 @@ violin_colors = [
 
 # Draw each violin separately to guarantee distinct colors.
 for i, (values, position) in enumerate(zip(plot_data, positions)):
-
     # remove bad queries that were not possible to process
     violin = ax.violinplot(
         [values],
@@ -385,9 +377,7 @@ for cap in boxplot["caps"]:
 ax.set_xticks(positions)
 ax.set_xticklabels(plot_labels, rotation=20, ha="right")
 ax.set_ylabel("Normalized MCES distance")
-ax.set_title(
-    "Normalized MCES distance: Best MCES match vs retrieval methods"
-)
+ax.set_title("Normalized MCES distance: Best MCES match vs retrieval methods")
 ax.grid(axis="y", alpha=0.25)
 ax.set_axisbelow(True)
 

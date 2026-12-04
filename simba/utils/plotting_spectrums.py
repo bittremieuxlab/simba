@@ -1,29 +1,14 @@
 from copy import deepcopy
-<<<<<<< HEAD
-from pathlib import Path
-
-import matplotlib.pyplot as plt
-from matplotlib.offsetbox import AnchoredText
-
-=======
 from io import BytesIO
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import spectrum_utils.plot as sup
 from PIL import Image
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 from rdkit import Chem
 from rdkit.Chem import rdFMCS
 from rdkit.Chem.Draw import rdMolDraw2D
 
-<<<<<<< HEAD
-import spectrum_utils.plot as sup
-
-from PIL import Image
-
-=======
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 
 # ----------------------------
 # RDKit: compute MCS
@@ -59,11 +44,7 @@ def draw_mcs_diff_png(
     drawer = rdMolDraw2D.MolDraw2DCairo(size[0], size[1])
     opts = drawer.drawOptions()
     opts.clearBackground = True
-<<<<<<< HEAD
-    opts.setBackgroundColour((1,1,1))
-=======
     opts.setBackgroundColour((1, 1, 1))
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
     opts.bondLineWidth = line_width
     opts.useBWAtomPalette()
 
@@ -97,19 +78,11 @@ def draw_mcs_diff_png(
     highlight_atoms = list(common_atoms) + diff_atoms
     highlight_bonds = list(common_bonds) + diff_bonds
 
-<<<<<<< HEAD
-    atom_colors = {idx: col_common for idx in common_atoms}
-    atom_colors.update({idx: col_diff for idx in diff_atoms})
-
-    bond_colors = {idx: col_common for idx in common_bonds}
-    bond_colors.update({idx: col_diff for idx in diff_bonds})
-=======
     atom_colors = dict.fromkeys(common_atoms, col_common)
     atom_colors.update(dict.fromkeys(diff_atoms, col_diff))
 
     bond_colors = dict.fromkeys(common_bonds, col_common)
     bond_colors.update(dict.fromkeys(diff_bonds, col_diff))
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 
     rdMolDraw2D.PrepareAndDrawMolecule(
         drawer,
@@ -118,23 +91,13 @@ def draw_mcs_diff_png(
         highlightBonds=highlight_bonds,
         highlightAtomColors=atom_colors,
         highlightBondColors=bond_colors,
-<<<<<<< HEAD
-        highlightAtomRadii={idx: 0.35 for idx in common_atoms},
-=======
         highlightAtomRadii=dict.fromkeys(common_atoms, 0.35),
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
     )
 
     drawer.FinishDrawing()
 
-<<<<<<< HEAD
-    from io import BytesIO
-    return Image.open(BytesIO(drawer.GetDrawingText()))
-    
-=======
     return Image.open(BytesIO(drawer.GetDrawingText()))
 
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 
 # ----------------------------
 # MAIN (PNG pipeline)
@@ -185,13 +148,6 @@ def plot_pair_mols_plus_spectrum_png(
     ax = fig.add_subplot(111)
 
     sup.mirror(
-<<<<<<< HEAD
-        s1.remove_precursor_peak(fragment_tol_mass, fragment_tol_mode).filter_intensity(0.01),
-        s2.remove_precursor_peak(fragment_tol_mass, fragment_tol_mode).filter_intensity(0.01),
-        ax=ax,
-    )
-    ax.set_title(f"MCES ground truth: {metrics['mces_gt']:.2f} MCES pred: {metrics['mces_pred']:.2f}")
-=======
         s1.remove_precursor_peak(fragment_tol_mass, fragment_tol_mode).filter_intensity(
             0.01
         ),
@@ -203,7 +159,6 @@ def plot_pair_mols_plus_spectrum_png(
     ax.set_title(
         f"MCES ground truth: {metrics['mces_gt']:.2f} MCES pred: {metrics['mces_pred']:.2f}"
     )
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
     ax.set_xlim(mz_min, mz_max)
     ax.grid(False)
     ax.minorticks_off()

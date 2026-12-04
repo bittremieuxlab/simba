@@ -499,11 +499,14 @@ def _plot_cm(
 ) -> None:
     """Plot confusion matrix."""
     import matplotlib.pyplot as plt
-    from sklearn.metrics import balanced_accuracy_score, confusion_matrix, accuracy_score
+    from sklearn.metrics import (
+        accuracy_score,
+        confusion_matrix,
+    )
 
     cm = confusion_matrix(true, preds)
     accuracy = accuracy_score(true, preds)
-    print(f'Edit distance accuracy calculated: {accuracy}')
+    print(f"Edit distance accuracy calculated: {accuracy}")
     # Normalize
     cm_normalized = cm.astype("float") / cm.sum(axis=1)[:, np.newaxis]
 

@@ -3,10 +3,9 @@ import os
 import pickle
 import sys
 
-
 import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
 import numpy as np
+from matplotlib.patches import Patch
 from rdkit import Chem
 
 
@@ -54,8 +53,8 @@ TOP_N_ADDUCTS = 4
 
 
 # Populated automatically before loading the per-method results.
-#ADDUCTS_TO_EVALUATE = ['M+H', 'M-H', '[M+Na]+', 'M+FA-H']
-ADDUCTS_TO_EVALUATE= None
+# ADDUCTS_TO_EVALUATE = ['M+H', 'M-H', '[M+Na]+', 'M+FA-H']
+ADDUCTS_TO_EVALUATE = None
 
 # The pickle must contain the query spectra in the same order as the arrays in
 # results["norm_mces_distances_by_method"][method].
@@ -89,8 +88,7 @@ VALID_SIMBA_SOURCES = {"pickle", "json"}
 
 if SIMBA_SOURCE not in VALID_SIMBA_SOURCES:
     raise ValueError(
-        f"Invalid SIMBA_SOURCE={SIMBA_SOURCE!r}. "
-        f"Expected one of {VALID_SIMBA_SOURCES}."
+        f"Invalid SIMBA_SOURCE={SIMBA_SOURCE!r}. Expected one of {VALID_SIMBA_SOURCES}."
     )
 
 
@@ -117,8 +115,6 @@ JSON_REFERENCE_SMILES_FIELD = "reference_smiles"
 JSON_QUERY_ADDUCT_FIELD = "adduct"
 
 
-
-
 method_sources = {
     "modified_cosine": {
         "source_type": "pickle",
@@ -138,8 +134,6 @@ method_sources = {
 }
 
 
-
-
 # =============================================================================
 # Helpers
 # =============================================================================
@@ -150,7 +144,6 @@ def get_mces_class():
     if SIMBA_REPOSITORY_ROOT not in sys.path:
         sys.path.insert(0, SIMBA_REPOSITORY_ROOT)
 
-
     try:
         from legacy.old_scripts.simba.analog_discovery.mces import MCES
     except ImportError as error:
@@ -159,10 +152,7 @@ def get_mces_class():
             "your SIMBA repository before running this script."
         ) from error
 
-
     return MCES
-
-
 
 
 def normalize_adduct(adduct):
@@ -176,17 +166,12 @@ def normalize_adduct(adduct):
     if adduct is None:
         return None
 
-
     raw = str(adduct).strip()
 
-
     if ADDUCTS_TO_EVALUATE is None:
-        raise RuntimeError(
-            "ADDUCTS_TO_EVALUATE has not been initialized yet."
-        )
+        raise RuntimeError("ADDUCTS_TO_EVALUATE has not been initialized yet.")
 
-
-    #return raw if raw in ADDUCTS_TO_EVALUATE else None
+    # return raw if raw in ADDUCTS_TO_EVALUATE else None
     for target_adduct in ADDUCTS_TO_EVALUATE:
         if target_adduct in raw:
             return target_adduct
@@ -194,15 +179,12 @@ def normalize_adduct(adduct):
     return None
 
 
-
 def get_spectrum_adduct(spectrum):
     """Read the adduct from spectrum.params['adduct'] safely."""
     params = getattr(spectrum, "params", None)
 
-
     if params is None:
         return None
-
 
     try:
         return params.get(ADDUCT_PARAM)
@@ -211,8 +193,6 @@ def get_spectrum_adduct(spectrum):
             return params[ADDUCT_PARAM]
         except (KeyError, TypeError):
             return None
-
-
 
 
 def find_query_spectra(results):
@@ -225,7 +205,6 @@ def find_query_spectra(results):
     if QUERY_SPECTRA_KEY in results:
         return results[QUERY_SPECTRA_KEY]
 
-
     for key in QUERY_SPECTRA_FALLBACK_KEYS:
         if key in results:
             print(
@@ -234,14 +213,11 @@ def find_query_spectra(results):
             )
             return results[key]
 
-
     raise KeyError(
         "Could not find query spectra in the pickle. "
         f"Tried {QUERY_SPECTRA_KEY!r} and {QUERY_SPECTRA_FALLBACK_KEYS}. "
         f"Available top-level keys: {list(results.keys())}"
     )
-
-
 
 
 def get_most_common_query_adducts(method_sources, top_n=4):
@@ -266,68 +242,51 @@ def get_most_common_query_adducts(method_sources, top_n=4):
 
     if ADDUCTS_TO_EVALUATE is not None:
         return ADDUCTS_TO_EVALUATE
-    
+
     for method_label, source_config in method_sources.items():
         if source_config.get("source_type") != "pickle":
             continue
 
-
         pickle_file = source_config["file"]
-
 
         if not os.path.exists(pickle_file):
             continue
 
-
         with open(pickle_file, "rb") as file:
             results = pickle.load(file)
-
 
         try:
             query_spectra = find_query_spectra(results)
         except KeyError:
             continue
 
-
         counts = Counter()
-
 
         for spectrum in query_spectra:
             adduct = get_spectrum_adduct(spectrum)
 
-
             if adduct is None:
                 continue
 
-
             adduct = str(adduct).strip()
-
 
             if adduct:
                 counts[adduct] += 1
 
-
         if not counts:
             continue
 
-
         most_common = counts.most_common(top_n)
-
 
         print(
             f"Detected most common query adducts using "
             f"{method_label!r} ({pickle_file}):"
         )
 
-
         for rank, (adduct, count) in enumerate(most_common, start=1):
-            print(
-                f"  {rank}. {adduct}: {count} query spectra"
-            )
-
+            print(f"  {rank}. {adduct}: {count} query spectra")
 
         return [adduct for adduct, _ in most_common]
-
 
     raise ValueError(
         "Could not determine the most common query adducts. "
@@ -335,26 +294,20 @@ def get_most_common_query_adducts(method_sources, top_n=4):
     )
 
 
-
-
 def safe_mces_similarity(smiles1, smiles2, default=np.nan):
     """Compute MCES similarity while safely handling invalid SMILES/errors."""
     if smiles1 is None or smiles2 is None:
         return default
 
-
     smiles1 = str(smiles1)
     smiles2 = str(smiles2)
-
 
     mol1 = Chem.MolFromSmiles(smiles1)
     mol2 = Chem.MolFromSmiles(smiles2)
 
-
     if mol1 is None or mol2 is None:
         print(f"Invalid SMILES pair: {smiles1!r}, {smiles2!r}")
         return default
-
 
     try:
         mces_class = get_mces_class()
@@ -363,10 +316,7 @@ def safe_mces_similarity(smiles1, smiles2, default=np.nan):
         print(f"MCES failed for {smiles1!r}, {smiles2!r}: {error}")
         return default
 
-
     return similarity if np.isfinite(similarity) else default
-
-
 
 
 # =============================================================================
@@ -409,9 +359,7 @@ def load_pickle_values_by_adduct(
     distance_key = "norm_mces_distances_by_method"
 
     if distance_key not in results:
-        raise KeyError(
-            f"{pickle_file!r} does not contain {distance_key!r}."
-        )
+        raise KeyError(f"{pickle_file!r} does not contain {distance_key!r}.")
 
     distances_by_method = results[distance_key]
 
@@ -435,10 +383,7 @@ def load_pickle_values_by_adduct(
     try:
         query_spectra = find_query_spectra(results)
 
-        print(
-            f"{method_name}: using query spectra from its own pickle: "
-            f"{pickle_file}"
-        )
+        print(f"{method_name}: using query spectra from its own pickle: {pickle_file}")
 
     except KeyError:
         fallback_file = query_spectra_fallback_pickle
@@ -489,10 +434,7 @@ def load_pickle_values_by_adduct(
             f"{query_spectra_fallback_pickle!r}."
         )
 
-    grouped = {
-        adduct: []
-        for adduct in ADDUCTS_TO_EVALUATE
-    }
+    grouped = {adduct: [] for adduct in ADDUCTS_TO_EVALUATE}
 
     unknown_counts = {}
 
@@ -501,20 +443,12 @@ def load_pickle_values_by_adduct(
         canonical_adduct = normalize_adduct(raw_adduct)
 
         if canonical_adduct is None:
-            label = (
-                "<missing>"
-                if raw_adduct is None
-                else str(raw_adduct)
-            )
-            unknown_counts[label] = (
-                unknown_counts.get(label, 0) + 1
-            )
+            label = "<missing>" if raw_adduct is None else str(raw_adduct)
+            unknown_counts[label] = unknown_counts.get(label, 0) + 1
             continue
 
         if np.isfinite(value):
-            grouped[canonical_adduct].append(
-                float(value)
-            )
+            grouped[canonical_adduct].append(float(value))
 
     grouped = {
         adduct: np.asarray(
@@ -544,73 +478,55 @@ def load_json_values_by_adduct(json_file):
     if not os.path.exists(json_file):
         raise FileNotFoundError(f"JSON file not found: {json_file}")
 
-
-    with open(json_file, "r", encoding="utf-8") as file:
+    with open(json_file, encoding="utf-8") as file:
         json_data = json.load(file)
-
 
     if not isinstance(json_data, list):
         raise TypeError("The top-level JSON object must be a list of query records.")
 
-
     grouped = {adduct: [] for adduct in ADDUCTS_TO_EVALUATE}
     skipped_queries = 0
-
 
     for row_number, query_record in enumerate(json_data):
         if not isinstance(query_record, dict):
             skipped_queries += 1
             continue
 
-
         query_index = query_record.get("query_index", row_number)
         query_smiles = query_record.get(JSON_QUERY_SMILES_FIELD)
         raw_adduct = query_record.get(JSON_QUERY_ADDUCT_FIELD)
         canonical_adduct = normalize_adduct(raw_adduct)
 
-
         # Skip queries whose adduct is not one of the requested groups.
         if canonical_adduct is None:
             continue
 
-
         if query_smiles is None:
-            print(
-                f"Skipping query {query_index}: "
-                f"missing {JSON_QUERY_SMILES_FIELD!r}."
-            )
+            print(f"Skipping query {query_index}: missing {JSON_QUERY_SMILES_FIELD!r}.")
             skipped_queries += 1
             continue
 
-
         top_matches = query_record.get("top_matches", [])
-
 
         if not isinstance(top_matches, list):
             print(f"Skipping query {query_index}: 'top_matches' is not a list.")
             skipped_queries += 1
             continue
 
-
         if JSON_TOP_K is not None:
             top_matches = top_matches[:JSON_TOP_K]
 
-
         mces_similarities = []
-
 
         for match in top_matches:
             if not isinstance(match, dict):
                 continue
 
-
             reference_smiles = match.get(JSON_REFERENCE_SMILES_FIELD)
             similarity = safe_mces_similarity(reference_smiles, query_smiles)
 
-
             if np.isfinite(similarity):
                 mces_similarities.append(similarity)
-
 
         if not mces_similarities:
             print(
@@ -620,34 +536,26 @@ def load_json_values_by_adduct(json_file):
             skipped_queries += 1
             continue
 
-
         best_similarity = float(np.max(mces_similarities))
         normalized_distance = 1.0 - best_similarity
         grouped[canonical_adduct].append(normalized_distance)
 
-
     grouped = {
-        adduct: np.asarray(values, dtype=float)
-        for adduct, values in grouped.items()
+        adduct: np.asarray(values, dtype=float) for adduct, values in grouped.items()
     }
-
 
     print(
         f"Computed JSON MCES data from {json_file}; "
         f"{skipped_queries} requested-adduct queries skipped."
     )
 
-
     return grouped
-
-
 
 
 def load_method_values_by_adduct(method_label, source_config):
     """Load values for one algorithm, grouped by query adduct."""
     source_type = source_config["source_type"]
     source_file = source_config["file"]
-
 
     if source_type == "pickle":
         pickle_method = source_config.get("pickle_method", method_label)
@@ -656,17 +564,12 @@ def load_method_values_by_adduct(method_label, source_config):
             method_name=pickle_method,
         )
 
-
     if source_type == "json":
         return load_json_values_by_adduct(source_file)
 
-
     raise ValueError(
-        f"Unsupported source type {source_type!r} "
-        f"for method {method_label!r}."
+        f"Unsupported source type {source_type!r} for method {method_label!r}."
     )
-
-
 
 
 # =============================================================================
@@ -684,8 +587,6 @@ print(
     f"\nEvaluating the {len(ADDUCTS_TO_EVALUATE)} most common query adducts: "
     f"{ADDUCTS_TO_EVALUATE}\n"
 )
-
-
 
 
 # =============================================================================
@@ -712,26 +613,15 @@ for method_label, source_config in method_sources.items():
         print(f"Skipping {method_label}: {error}")
         continue
 
-
     results_by_method[method_label] = grouped_values
 
+    counts = {adduct: len(values) for adduct, values in grouped_values.items()}
 
-    counts = {
-        adduct: len(values)
-        for adduct, values in grouped_values.items()
-    }
-
-
-    print(
-        f"Loaded {method_label} from {source_config['source_type']}: "
-        f"{counts}"
-    )
+    print(f"Loaded {method_label} from {source_config['source_type']}: {counts}")
 
 
 if not results_by_method:
     raise ValueError("No valid algorithm results were loaded.")
-
-
 
 
 # =============================================================================
@@ -746,15 +636,12 @@ def plot_per_algorithm(results_by_method):
     """
     output_files = []
 
-
     for method_label, grouped_values in results_by_method.items():
         plot_data = []
         labels = []
 
-
         for adduct in ADDUCTS_TO_EVALUATE:
             values = grouped_values.get(adduct, np.array([]))
-
 
             if len(values) == 0:
                 print(
@@ -763,23 +650,16 @@ def plot_per_algorithm(results_by_method):
                 )
                 continue
 
-
             plot_data.append(values)
             labels.append(adduct)
-
 
         if not plot_data:
             print(f"{method_label}: no adduct groups available to plot.")
             continue
 
-
-        fig, ax = plt.subplots(
-            figsize=(max(7, 1.6 * len(plot_data)), 5)
-        )
-
+        fig, ax = plt.subplots(figsize=(max(7, 1.6 * len(plot_data)), 5))
 
         positions = np.arange(1, len(plot_data) + 1)
-
 
         ax.violinplot(
             plot_data,
@@ -789,7 +669,6 @@ def plot_per_algorithm(results_by_method):
             showextrema=False,
         )
 
-
         ax.boxplot(
             plot_data,
             positions=positions,
@@ -797,11 +676,9 @@ def plot_per_algorithm(results_by_method):
             showfliers=False,
         )
 
-
         # Explicit median markers and labels.
         medians = [float(np.median(values)) for values in plot_data]
         ax.scatter(positions, medians, zorder=3)
-
 
         for x, median, values in zip(positions, medians, plot_data):
             ax.annotate(
@@ -814,29 +691,22 @@ def plot_per_algorithm(results_by_method):
                 fontsize=9,
             )
 
-
         ax.set_xticks(positions)
         ax.set_xticklabels(labels)
         ax.set_ylabel("Normalized MCES distance")
         ax.set_xlabel("Query adduct")
-        ax.set_title(
-            f"{method_label}: analog-search performance by query adduct"
-        )
+        ax.set_title(f"{method_label}: analog-search performance by query adduct")
         ax.grid(axis="y", alpha=0.3)
-
 
         if CLIP_NORMALIZED_VALUES:
             ax.set_ylim(0, 1)
         else:
             ax.set_ylim(0, 0.8)
 
-
         plt.tight_layout()
-
 
         root, ext = os.path.splitext(OUTPUT_PLOT)
         output_file = f"{root}_{method_label}{ext or '.png'}"
-
 
         fig.savefig(
             output_file,
@@ -844,18 +714,13 @@ def plot_per_algorithm(results_by_method):
             bbox_inches="tight",
         )
 
-
         output_files.append(output_file)
         plt.show()
         plt.close(fig)
 
-
         print(f"Saved plot to: {output_file}")
 
-
     return output_files
-
-
 
 
 def plot_combined(results_by_method):
@@ -877,9 +742,7 @@ def plot_combined(results_by_method):
     if n_adducts == 0:
         raise ValueError("ADDUCTS_TO_EVALUATE cannot be empty.")
 
-    fig, ax = plt.subplots(
-        figsize=(max(10, 2.5 * n_methods), 6)
-    )
+    fig, ax = plt.subplots(figsize=(max(10, 2.5 * n_methods), 6))
 
     # -------------------------------------------------------------------------
     # One fixed color per adduct.
@@ -892,8 +755,7 @@ def plot_combined(results_by_method):
     cmap = plt.get_cmap("tab10")
 
     adduct_colors = {
-        adduct: cmap(i % cmap.N)
-        for i, adduct in enumerate(ADDUCTS_TO_EVALUATE)
+        adduct: cmap(i % cmap.N) for i, adduct in enumerate(ADDUCTS_TO_EVALUATE)
     }
 
     # Center of each algorithm group.
@@ -915,7 +777,6 @@ def plot_combined(results_by_method):
         0.60 / max(n_adducts, 1),
     )
 
-
     all_values = []
 
     for method_idx, method_label in enumerate(methods):
@@ -929,18 +790,12 @@ def plot_combined(results_by_method):
             values = values[np.isfinite(values)]
 
             if len(values) == 0:
-                print(
-                    f"{method_label}: no valid values for "
-                    f"query adduct {adduct!r}."
-                )
+                print(f"{method_label}: no valid values for query adduct {adduct!r}.")
                 continue
 
             all_values.append(values)
 
-            position = (
-                method_centers[method_idx]
-                + adduct_offsets[adduct_idx]
-            )
+            position = method_centers[method_idx] + adduct_offsets[adduct_idx]
 
             color = adduct_colors[adduct]
 
@@ -1003,8 +858,7 @@ def plot_combined(results_by_method):
 
             # Median and number of queries.
             ax.annotate(
-                f"med={median:.3f}\n"
-                f"n={len(values)}",
+                f"med={median:.3f}\nn={len(values)}",
                 xy=(position, median),
                 xytext=(0, 9),
                 textcoords="offset points",
@@ -1030,9 +884,7 @@ def plot_combined(results_by_method):
 
     ax.set_xlabel("Algorithm")
     ax.set_ylabel("Normalized MCES distance")
-    ax.set_title(
-        "Analog-search performance by algorithm and query adduct"
-    )
+    ax.set_title("Analog-search performance by algorithm and query adduct")
 
     ax.grid(
         axis="y",
@@ -1100,11 +952,8 @@ elif PLOT_MODE == "combined":
     output_files = plot_combined(results_by_method)
 else:
     raise ValueError(
-        f"Invalid PLOT_MODE={PLOT_MODE!r}. "
-        "Use 'per_algorithm' or 'combined'."
+        f"Invalid PLOT_MODE={PLOT_MODE!r}. Use 'per_algorithm' or 'combined'."
     )
-
-
 
 
 # =============================================================================
@@ -1119,15 +968,12 @@ print("=" * 72)
 for method_label, grouped_values in results_by_method.items():
     print(f"\n{method_label}")
 
-
     for adduct in ADDUCTS_TO_EVALUATE:
         values = grouped_values.get(adduct, np.array([]))
-
 
         if len(values) == 0:
             print(f"  {adduct}: n=0")
             continue
-
 
         print(
             f"  {adduct}: "
@@ -1135,11 +981,3 @@ for method_label, grouped_values in results_by_method.items():
             f"median={np.median(values):.4f}, "
             f"mean={np.mean(values):.4f}"
         )
-
-
-
-
-
-
-
-

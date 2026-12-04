@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from simba.core.chemistry.chem_utils import ADDUCT_TO_MASS
 from simba.core.models.similarity_models import (
     CustomizedCrossEntropyLoss,
     SimilarityModelMultitask,
@@ -101,7 +102,7 @@ class TestEmbedderMultitask:
     def sample_batch(self):
         batch_size = 2
         n_peaks = 10
-        n_adducts = 48  # Length of ADDUCT_TO_MASS dictionary
+        n_adducts = len(ADDUCT_TO_MASS)  # one-hot width the encoder expects
 
         return {
             "mz_0": torch.randn(batch_size, n_peaks),
@@ -360,17 +361,23 @@ class TestEmbedderMultitask:
     def test_contrastive_off_by_default(self, embedder):
         assert embedder.use_contrastive_loss is False
         assert embedder.explicit_loss_weights is None
-        assert not any(k.startswith("contrastive_projection") for k in embedder.state_dict())
+        assert not any(
+            k.startswith("contrastive_projection") for k in embedder.state_dict()
+        )
 
     def test_init_with_contrastive_projection_head(self, embedder_config):
         # projection head on by default once the contrastive loss is enabled
         embedder_config["use_contrastive_loss"] = True
         embedder = SimilarityModelMultitask(**embedder_config)
-        assert any(k.startswith("contrastive_projection") for k in embedder.state_dict())
+        assert any(
+            k.startswith("contrastive_projection") for k in embedder.state_dict()
+        )
 
         embedder_config["use_contrastive_projection_head"] = False
         embedder = SimilarityModelMultitask(**embedder_config)
-        assert not any(k.startswith("contrastive_projection") for k in embedder.state_dict())
+        assert not any(
+            k.startswith("contrastive_projection") for k in embedder.state_dict()
+        )
 
     def test_compute_contrastive_loss(self, embedder_config):
         torch.manual_seed(0)

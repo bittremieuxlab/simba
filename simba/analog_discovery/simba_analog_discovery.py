@@ -110,9 +110,7 @@ class AnalogDiscovery:
             # Best candidate -> 1.0
             # Worst candidate -> 0.0
             if len(ranking) > 1:
-                ranking_total[row_index] = (
-                    1.0 - ranking / (len(ranking) - 1)
-                )
+                ranking_total[row_index] = 1.0 - ranking / (len(ranking) - 1)
             else:
                 ranking_total[row_index] = 1.0
 

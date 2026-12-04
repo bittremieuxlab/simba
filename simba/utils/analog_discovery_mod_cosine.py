@@ -41,13 +41,13 @@ sys.path.insert(0, str(project_root))
 
 # We still use SIMBA utilities only for loading/preprocessing spectra and evaluation helpers.
 # The SIMBA neural model is NOT used in this notebook.
-from legacy.old_scripts.simba.analog_discovery.mces import MCES  # noqa: E402
-from simba.core.chemistry.similarity_metrics import (  # noqa: E402
+from legacy.old_scripts.simba.analog_discovery.mces import MCES
+from simba.core.chemistry.similarity_metrics import (
     MolecularSimilarityMetrics as GroundTruth,
 )
-from simba.core.data.preprocessor import Preprocessor  # noqa: E402
-from simba.utils.config_utils import get_config_path  # noqa: E402
-from simba.workflows.utils import load_spectra  # noqa: E402
+from simba.core.data.preprocessor import Preprocessor
+from simba.utils.config_utils import get_config_path
+from simba.workflows.utils import load_spectra
 
 
 try:
@@ -59,7 +59,7 @@ except ImportError as e:
     ) from e
 
 
-from pathlib import Path  # noqa: E402
+from pathlib import Path
 
 
 FIGURE_DIR = Path(".")
@@ -120,6 +120,8 @@ cfg.model.use_ion_activation = USE_METADATA
 cfg.model.features.use_only_protonized_adducts = False
 cfg.preprocessing = "tfs_auto"
 cfg.hardware.accelerator = "gpu"
+
+cfg.model.features.use_only_protonized_adducts
 
 # ## Input files
 
@@ -212,9 +214,11 @@ if WRITE_REFERENCE_SPECTRA:
 # %% Cell 16
 metadata_fields = ["ce", "ion_activation", "ionization_method", "adduct", "ionmode"]
 
+
 def _set_param_and_attr(spectrum, key, value):
     spectrum.params[key] = value
     setattr(spectrum, key, value)
+
 
 def _safe_collision_energy(s):
     ce = s.params.get("collision_energy", s.params.get("ce", "30"))
@@ -225,6 +229,7 @@ def _safe_collision_energy(s):
         return str(int(float(ce)))
     except Exception:
         return "30"
+
 
 if USE_METADATA:
     if PUT_METADATA_TO_ZEROS:
@@ -285,15 +290,13 @@ def _get_first_existing(obj, names, default=None):
                 return value
     return default
 
-<<<<<<< HEAD
-=======
 
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 def _get_param_first(spectrum, names, default=None):
     for name in names:
         if name in spectrum.params and spectrum.params[name] is not None:
             return spectrum.params[name]
     return default
+
 
 def _extract_peaks(spectrum):
     mz = _get_first_existing(spectrum, ["mz", "m/z", "mzs"])
@@ -315,10 +318,7 @@ def _extract_peaks(spectrum):
     order = np.argsort(mz)
     return mz[order], intensities[order]
 
-<<<<<<< HEAD
-=======
 
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 def _extract_precursor_mz(spectrum):
     precursor = _get_first_existing(spectrum, ["precursor_mz", "precursor"])
     if precursor is None:
@@ -336,10 +336,7 @@ def _extract_precursor_mz(spectrum):
     except Exception:
         return None
 
-<<<<<<< HEAD
-=======
 
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 def to_matchms_spectrum(spectrum):
     mz, intensities = _extract_peaks(spectrum)
     metadata = dict(getattr(spectrum, "params", {}))
@@ -378,6 +375,7 @@ modified_cosine = ModifiedCosine(
     intensity_power=0.5,
 )
 
+
 def score_modified_cosine(query_spectrum, reference_spectrum):
     score = modified_cosine.pair(query_spectrum, reference_spectrum)
 
@@ -401,6 +399,7 @@ def score_modified_cosine(query_spectrum, reference_spectrum):
 
     return float(cosine), int(0 if np.isnan(n_matches) else n_matches)
 
+
 n_query = len(query_matchms)
 n_reference = len(reference_matchms)
 
@@ -410,6 +409,8 @@ n_matching_peaks = np.zeros((n_query, n_reference), dtype=np.int16)
 for i, q in enumerate(tqdm(query_matchms, desc="Scoring query spectra")):
     for j, r in enumerate(reference_matchms):
         ranking[i, j], n_matching_peaks[i, j] = score_modified_cosine(q, r)
+
+ranking.shape
 
 # The `ranking` matrix replaces SIMBA's ranking. Here, **larger values mean better matches**.
 
@@ -513,10 +514,7 @@ def safe_mces_sim(smiles1, smiles2, default=np.nan):
     except Exception:
         return default
 
-<<<<<<< HEAD
-=======
 
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 mces_k_retrieved = [
     [
         safe_mces_sim(
@@ -559,13 +557,9 @@ best_modified_cosine_scores = [
 
 print(f"Retrieved spectra evaluated: {len(spectrums_retrieved)}")
 print(f"Mean best top-{TOP_K} MCES similarity: {np.nanmean(mces_sims):.3f}")
-<<<<<<< HEAD
-print(f"Mean modified cosine of structurally best top-{TOP_K} hit: {np.nanmean(best_modified_cosine_scores):.3f}")
-=======
 print(
     f"Mean modified cosine of structurally best top-{TOP_K} hit: {np.nanmean(best_modified_cosine_scores):.3f}"
 )
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 
 
 # %% Cell 37
@@ -597,71 +591,36 @@ plt.grid(alpha=0.3)
 save_current_figure("normalized_mces_distance_boxplot.png")
 
 
-<<<<<<< HEAD
 import matplotlib.pyplot as plt
-import seaborn as sns
 import numpy as np
-norm_mces_sims= [1-m for m in mces_sims if m is not None]
-=======
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import seaborn as sns  # noqa: E402
+import seaborn as sns
 
 
 norm_mces_sims = [1 - m for m in mces_sims if m is not None]
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 
 # Choose ONE palette and reuse it everywhere in the paper
 colors = sns.color_palette("deep", n_colors=6)
 
 plt.figure(figsize=(2, 5))
 
-<<<<<<< HEAD
-sns.violinplot(
-    data=[norm_mces_sims],
-    inner=None,
-    scale="width",
-    cut=0,
-    palette=['r']
-)
-=======
 sns.violinplot(data=[norm_mces_sims], inner=None, scale="width", cut=0, palette=["r"])
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 
 sns.boxplot(
     data=[norm_mces_sims],
     width=0.2,
     showcaps=True,
-<<<<<<< HEAD
-    boxprops={'facecolor': 'none'},
-    showfliers=False,
-    whiskerprops={'linewidth': 2},
-    medianprops={'color': 'black', 'linewidth': 2}
-=======
     boxprops={"facecolor": "none"},
     showfliers=False,
     whiskerprops={"linewidth": 2},
     medianprops={"color": "black", "linewidth": 2},
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 )
 stacked_labels = [
     "SIMBA with metadata",
 ]
-<<<<<<< HEAD
-plt.xticks(
-    ticks=range(len([norm_mces_sims])),
-    labels=stacked_labels,
-    fontsize=8
-)
-
-plt.ylim([-0.05, 0.7])
-plt.ylabel('Normalized MCES distance')
-=======
 plt.xticks(ticks=range(len([norm_mces_sims])), labels=stacked_labels, fontsize=8)
 
 plt.ylim([-0.05, 0.7])
 plt.ylabel("Normalized MCES distance")
->>>>>>> ed28c05658a6b886f9854d4fd1a4a4395009b1f5
 plt.grid(alpha=0.3)
 # ## Save results
 

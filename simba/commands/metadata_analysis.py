@@ -47,7 +47,6 @@ def metadata_analysis(overrides: tuple[str, ...]) -> None:
 
     from simba.utils.config_utils import get_config_path
     from simba.utils.logger_setup import logger
-
     from simba.workflows.inference_metadata_analysis import (
         run_inference as run_inference,
     )

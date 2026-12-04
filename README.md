@@ -244,6 +244,7 @@ MCES distances are converted to similarity scores as `sim = 1 - mces / max_mces`
 
 ```python
 import networkx as nx
+
 G = nx.read_graphml("output/molecular_network.graphml")
 print(f"{G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
 ```
@@ -412,11 +413,11 @@ Preprocessing produces:
 ```python
 import pickle
 
-with open('/path/to/preprocessed_data/mapping.pkl', 'rb') as f:
+with open("/path/to/preprocessed_data/mapping.pkl", "rb") as f:
     data = pickle.load(f)
 
-mol_train = data['molecule_pairs_train']
-print(mol_train.df_smiles)       # DataFrame: unique SMILES → original spectrum indices
+mol_train = data["molecule_pairs_train"]
+print(mol_train.df_smiles)  # DataFrame: unique SMILES → original spectrum indices
 print(mol_train.unique_spectra)  # list of Spectrum objects, one per unique molecule
 ```
 

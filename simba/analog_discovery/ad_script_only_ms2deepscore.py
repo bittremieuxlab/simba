@@ -10,6 +10,7 @@ which avoids CUDA kernel compatibility errors on unsupported GPUs.
 
 import os
 
+
 # -----------------------------------------------------------------------------
 # Force CPU before importing PyTorch/MS2DeepScore.
 # This avoids: RuntimeError: CUDA error: no kernel image is available for execution
@@ -23,19 +24,20 @@ if MS2DEEPSCORE_FORCE_CPU:
 
 import copy
 import pickle
-from typing import Any, Iterable, Optional
+from collections.abc import Iterable
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
 import spectrum_utils.plot as sup
 from hydra import compose, initialize_config_dir
-from rdkit import Chem
-from tqdm.auto import tqdm
-
 from matchms import Spectrum as MatchmsSpectrum
 from matchms import calculate_scores
 from ms2deepscore import MS2DeepScore
 from ms2deepscore.models import load_model as load_ms2deepscore_model
+from rdkit import Chem
+from tqdm.auto import tqdm
+
 
 if MS2DEEPSCORE_FORCE_CPU:
     import torch
@@ -53,9 +55,9 @@ from simba.workflows.utils import load_spectra
 # =============================================================================
 # Parameters
 # =============================================================================
-SUFIX='unique_compounds'
-REMOVE_REDUNDAT_SPECTRA=False
-RETURN_UNIQUE_COMPOUNDS=True
+SUFIX = "unique_compounds"
+REMOVE_REDUNDAT_SPECTRA = False
+RETURN_UNIQUE_COMPOUNDS = True
 
 written_spectra_file = "/home/spiedrahita/simba/all_spectrums_reference.pkl"
 OPEN_REFERENCE_SPECTRA = False
@@ -77,13 +79,15 @@ MS2DEEPSCORE_MAX_MZ = 1000.0
 TOP_K = 10
 RANDOM_SEED = 42
 OUTPUT_DIR = "/data/simba_files_/"
-OUTPUT_PICKLE_FILE = os.path.join(OUTPUT_DIR, f"analog_discovery_ms2deepscore_results_tf_{SUFIX}.pkl")
+OUTPUT_PICKLE_FILE = os.path.join(
+    OUTPUT_DIR, f"analog_discovery_ms2deepscore_results_tf_{SUFIX}.pkl"
+)
 RESUME_FROM_EXISTING_PICKLE = True
 
-#reference_file = "/data/nist_spectra_protonized.mgf"
+# reference_file = "/data/nist_spectra_protonized.mgf"
 
-#reference_file= '/data/msnlib_filtered.mgf
-reference_file = '/data/tfs_ms2_ref.mgf'
+# reference_file= '/data/msnlib_filtered.mgf
+reference_file = "/data/tfs_ms2_ref.mgf"
 casmi_file = "/data/casmi_all_spectra.mgf"
 
 print(f"Will run scoring method: {SCORING_METHOD}")
@@ -196,15 +200,15 @@ if USE_METADATA:
     if PUT_METADATA_TO_ZEROS_REFERENCE:
         for j, spectrum in enumerate(all_spectrums_reference):
             all_spectrums_reference[j].params["ionization_method"] = "ESI"
-            setattr(all_spectrums_reference[j], "ionization_method", "ESI")
+            all_spectrums_reference[j].ionization_method = "ESI"
             all_spectrums_reference[j].params["ce"] = "30"
-            setattr(all_spectrums_reference[j], "ce", "30")
+            all_spectrums_reference[j].ce = "30"
             all_spectrums_reference[j].params["ion_activation"] = "HCD"
-            setattr(all_spectrums_reference[j], "ion_activation", "HCD")
+            all_spectrums_reference[j].ion_activation = "HCD"
             all_spectrums_reference[j].params["adduct"] = "[M+H]+"
-            setattr(all_spectrums_reference[j], "adduct", "[M+H]+")
+            all_spectrums_reference[j].adduct = "[M+H]+"
             all_spectrums_reference[j].params["ionmode"] = "positive"
-            setattr(all_spectrums_reference[j], "ionmode", "positive")
+            all_spectrums_reference[j].ionmode = "positive"
     else:
         for j, spectrum in enumerate(all_spectrums_reference):
             if "collision_energy" in spectrum.params:
@@ -212,23 +216,35 @@ if USE_METADATA:
                 if isinstance(ce, str) and "[" in ce:
                     ce = str(int(float(ce.strip("[]"))))
                 all_spectrums_reference[j].params["ce"] = str(int(float(ce)))
-                setattr(all_spectrums_reference[j], "ce", str(int(float(ce))))
+                all_spectrums_reference[j].ce = str(int(float(ce)))
 
             if "ion_source" in spectrum.params:
-                all_spectrums_reference[j].params["ionization_method"] = spectrum.params["ion_source"]
-                setattr(all_spectrums_reference[j], "ionization_method", spectrum.params["ion_source"])
+                all_spectrums_reference[j].params["ionization_method"] = (
+                    spectrum.params["ion_source"]
+                )
+                all_spectrums_reference[j].ionization_method = spectrum.params[
+                    "ion_source"
+                ]
 
             if "fragmentation_method" in spectrum.params:
-                all_spectrums_reference[j].params["ion_activation"] = spectrum.params["fragmentation_method"]
-                setattr(all_spectrums_reference[j], "ion_activation", spectrum.params["fragmentation_method"])
+                all_spectrums_reference[j].params["ion_activation"] = spectrum.params[
+                    "fragmentation_method"
+                ]
+                all_spectrums_reference[j].ion_activation = spectrum.params[
+                    "fragmentation_method"
+                ]
 
             if "adduct" in spectrum.params:
                 all_spectrums_reference[j].params["adduct"] = spectrum.params["adduct"]
-                setattr(all_spectrums_reference[j], "adduct", spectrum.params["adduct"])
+                all_spectrums_reference[j].adduct = spectrum.params["adduct"]
 
             if "ionmode" in spectrum.params:
-                all_spectrums_reference[j].params["ionmode"] = str(spectrum.params["ionmode"]).lower()
-                setattr(all_spectrums_reference[j], "ionmode", str(spectrum.params["ionmode"]).lower())
+                all_spectrums_reference[j].params["ionmode"] = str(
+                    spectrum.params["ionmode"]
+                ).lower()
+                all_spectrums_reference[j].ionmode = str(
+                    spectrum.params["ionmode"]
+                ).lower()
 else:
     for j, spectrum in enumerate(all_spectrums_reference):
         all_spectrums_reference[j].params = {
@@ -238,22 +254,23 @@ else:
 if USE_METADATA and PUT_METADATA_TO_ZEROS_QUERY:
     for j, spectrum in enumerate(all_spectrums_query):
         all_spectrums_query[j].params["ionization_method"] = "ESI"
-        setattr(all_spectrums_query[j], "ionization_method", "ESI")
+        all_spectrums_query[j].ionization_method = "ESI"
         all_spectrums_query[j].params["ce"] = "30"
-        setattr(all_spectrums_query[j], "ce", "30")
+        all_spectrums_query[j].ce = "30"
         all_spectrums_query[j].params["ion_activation"] = "HCD"
-        setattr(all_spectrums_query[j], "ion_activation", "HCD")
+        all_spectrums_query[j].ion_activation = "HCD"
         all_spectrums_query[j].params["adduct"] = "[M+H]+"
-        setattr(all_spectrums_query[j], "adduct", "[M+H]+")
+        all_spectrums_query[j].adduct = "[M+H]+"
         all_spectrums_query[j].params["ionmode"] = "positive"
-        setattr(all_spectrums_query[j], "ionmode", "positive")
+        all_spectrums_query[j].ionmode = "positive"
 
 
 # =============================================================================
 # Remove query molecules already present in the reference library
 # =============================================================================
 
-def canonicalize_smiles(smiles: Optional[str]) -> Optional[str]:
+
+def canonicalize_smiles(smiles: str | None) -> str | None:
     if smiles is None:
         return None
     try:
@@ -275,7 +292,9 @@ all_spectrums_query = [
     for spectrum in all_spectrums_query
     if canonicalize_smiles(spectrum.params.get("smiles")) not in reference_smiles
 ]
-print(f"Number of query spectra after removing molecules in reference: {len(all_spectrums_query)}")
+print(
+    f"Number of query spectra after removing molecules in reference: {len(all_spectrums_query)}"
+)
 
 try:
     if len(all_spectrums_query) > 2:
@@ -284,21 +303,24 @@ except Exception as exc:
     print(f"Skipping spectrum preview: {exc}")
 
 if REMOVE_REDUNDAT_SPECTRA:
-    print(f'Redundant spectra: Lets remove redundant spectra')
-    added_spectra= []
-    all_spectrums_no_redundant=[]
-    for s, canon_s in zip(all_spectrums_reference,reference_smiles):
+    print("Redundant spectra: Lets remove redundant spectra")
+    added_spectra = []
+    all_spectrums_no_redundant = []
+    for s, canon_s in zip(all_spectrums_reference, reference_smiles):
         if canon_s not in added_spectra:
             added_spectra.append(canon_s)
             all_spectrums_no_redundant.append(s)
 
     all_spectrums_reference = all_spectrums_no_redundant
-    print(f'After removing redundant spectra we get {len(all_spectrums_reference)} spectra')
+    print(
+        f"After removing redundant spectra we get {len(all_spectrums_reference)} spectra"
+    )
 
 
 # =============================================================================
 # MS2DeepScore scoring
 # =============================================================================
+
 
 def _get_first_existing(obj: Any, names: Iterable[str], default: Any = None) -> Any:
     for name in names:
@@ -340,7 +362,7 @@ def _extract_peaks(spectrum: Any) -> tuple[np.ndarray, np.ndarray]:
     return mz[order], intensities[order]
 
 
-def _extract_precursor_mz(spectrum: Any) -> Optional[float]:
+def _extract_precursor_mz(spectrum: Any) -> float | None:
     precursor = _get_first_existing(spectrum, ["precursor_mz", "precursor"])
     if precursor is None:
         precursor = _get_param_first(
@@ -372,9 +394,7 @@ def to_matchms_spectrum(spectrum: Any) -> MatchmsSpectrum:
 def has_ms2deepscore_compatible_peaks(spectrum: Any) -> bool:
     mz, intensities = _extract_peaks(spectrum)
     in_range = (
-        (mz >= MS2DEEPSCORE_MIN_MZ)
-        & (mz <= MS2DEEPSCORE_MAX_MZ)
-        & (intensities > 0)
+        (mz >= MS2DEEPSCORE_MIN_MZ) & (mz <= MS2DEEPSCORE_MAX_MZ) & (intensities > 0)
     )
     return int(np.sum(in_range)) >= MS2DEEPSCORE_MIN_PEAKS_IN_RANGE
 
@@ -384,6 +404,7 @@ def get_top_k_candidates(ranking: np.ndarray, reference_spectra: list, k: int = 
     top_scores = np.take_along_axis(ranking, top_indices, axis=1)
     top_spectra = [[reference_spectra[j] for j in row] for row in top_indices]
     return top_spectra, top_scores, top_indices
+
 
 def get_top_k_candidates_unique(
     ranking,
@@ -448,7 +469,6 @@ def get_top_k_candidates_unique(
     # Standard spectrum-level retrieval
     # ------------------------------------------------------------
     if not unique_compounds:
-
         k_eff = min(k, n_references)
 
         top_indices = np.argsort(
@@ -462,10 +482,7 @@ def get_top_k_candidates_unique(
             axis=1,
         )
 
-        top_spectra = [
-            [reference_spectra[idx] for idx in row]
-            for row in top_indices
-        ]
+        top_spectra = [[reference_spectra[idx] for idx in row] for row in top_indices]
 
         return top_spectra, top_scores, top_indices
 
@@ -476,7 +493,6 @@ def get_top_k_candidates_unique(
     compound_to_indices = {}
 
     for ref_idx, spectrum in enumerate(reference_spectra):
-
         smiles = spectrum.params.get("smiles")
 
         smiles = canonicalize_smiles(smiles)
@@ -496,13 +512,11 @@ def get_top_k_candidates_unique(
 
     if n_compounds < k:
         raise ValueError(
-            f"Only {n_compounds} unique compounds were found, "
-            f"but k={k} was requested."
+            f"Only {n_compounds} unique compounds were found, but k={k} was requested."
         )
 
     print(
-        f"Ranking {n_compounds} unique compounds "
-        f"from {n_references} reference spectra."
+        f"Ranking {n_compounds} unique compounds from {n_references} reference spectra."
     )
 
     # ============================================================
@@ -518,7 +532,6 @@ def get_top_k_candidates_unique(
     # ============================================================
 
     for query_idx in range(n_queries):
-
         query_ranking = ranking[query_idx]
 
         compound_median_scores = np.empty(
@@ -536,7 +549,6 @@ def get_top_k_candidates_unique(
         # --------------------------------------------------------
 
         for compound_idx, spectrum_indices in enumerate(compound_groups):
-
             spectrum_indices = np.asarray(
                 spectrum_indices,
                 dtype=np.int64,
@@ -546,40 +558,29 @@ def get_top_k_candidates_unique(
 
             # Compound score:
             # robust against compounds having many spectra.
-            compound_median_scores[compound_idx] = np.nanmedian(
-                scores
-            )
+            compound_median_scores[compound_idx] = np.nanmedian(scores)
 
             # Representative spectrum:
             # highest individually ranked spectrum for this compound.
             best_local_idx = np.nanargmax(scores)
 
-            compound_best_indices[compound_idx] = (
-                spectrum_indices[best_local_idx]
-            )
+            compound_best_indices[compound_idx] = spectrum_indices[best_local_idx]
 
         # --------------------------------------------------------
         # Rank compounds by MEDIAN score
         # Higher AnalogDiscovery ranking = better.
         # --------------------------------------------------------
 
-        best_compound_indices = np.argsort(
-            compound_median_scores
-        )[-k:][::-1]
+        best_compound_indices = np.argsort(compound_median_scores)[-k:][::-1]
 
         # Compound-level scores used for retrieval
-        selected_scores = compound_median_scores[
-            best_compound_indices
-        ]
+        selected_scores = compound_median_scores[best_compound_indices]
 
         # Spectrum representing each selected compound
-        selected_reference_indices = compound_best_indices[
-            best_compound_indices
-        ]
+        selected_reference_indices = compound_best_indices[best_compound_indices]
 
         selected_spectra = [
-            reference_spectra[idx]
-            for idx in selected_reference_indices
+            reference_spectra[idx] for idx in selected_reference_indices
         ]
 
         all_top_scores.append(selected_scores)
@@ -652,6 +653,7 @@ def _calculate_ms2deepscore_scores(reference_matchms, query_matchms, similarity_
 
     return calculate_scores(reference_matchms, query_matchms, similarity_model)
 
+
 def score_ms2deepscore_matrix(query_spectra: list, reference_spectra: list) -> dict:
     if not os.path.exists(MS2DEEPSCORE_MODEL_FILE):
         raise FileNotFoundError(
@@ -675,7 +677,9 @@ def score_ms2deepscore_matrix(query_spectra: list, reference_spectra: list) -> d
     ranking = np.zeros((len(query_spectra), len(reference_spectra)), dtype=np.float32)
 
     if query_valid.sum() == 0 or reference_valid.sum() == 0:
-        print("No compatible spectra for MS2DeepScore. Returning an all-zero ranking matrix.")
+        print(
+            "No compatible spectra for MS2DeepScore. Returning an all-zero ranking matrix."
+        )
         return {
             "ranking": ranking,
             "ms2deepscore_query_valid": query_valid,
@@ -726,12 +730,10 @@ def run_ms2deepscore(query_spectra: list, reference_spectra: list) -> dict:
     result = score_ms2deepscore_matrix(query_spectra, reference_spectra)
     ranking = result["ranking"]
     if RETURN_UNIQUE_COMPOUNDS:
-        function=get_top_k_candidates_unique
+        function = get_top_k_candidates_unique
     else:
-        function=get_top_k_candidates
-    top_spectra, top_scores, top_indices = function(
-        ranking, reference_spectra, k=TOP_K
-    )
+        function = get_top_k_candidates
+    top_spectra, top_scores, top_indices = function(ranking, reference_spectra, k=TOP_K)
 
     result.update(
         {
@@ -773,7 +775,9 @@ def save_results(results: dict, output_pickle_file: str = OUTPUT_PICKLE_FILE) ->
     print(f"Saved results to: {output_pickle_file}")
 
 
-def load_existing_results_if_available(output_pickle_file: str = OUTPUT_PICKLE_FILE) -> Optional[dict]:
+def load_existing_results_if_available(
+    output_pickle_file: str = OUTPUT_PICKLE_FILE,
+) -> dict | None:
     if not RESUME_FROM_EXISTING_PICKLE or not os.path.exists(output_pickle_file):
         return None
 
@@ -815,7 +819,9 @@ print("ranking shape:", ranking.shape)
 flat = ranking.ravel()
 length = min(len(flat), 10_000)
 if length > 0:
-    idx = np.random.default_rng(RANDOM_SEED).choice(flat.size, size=length, replace=False)
+    idx = np.random.default_rng(RANDOM_SEED).choice(
+        flat.size, size=length, replace=False
+    )
     samples_ranking = flat[idx]
     plt.figure()
     plt.hist(samples_ranking, bins=20)
@@ -831,11 +837,12 @@ if length > 0:
 os.chdir("/home/spiedrahita/simba/")
 import sys  # noqa: E402
 
+
 sys.path.insert(0, "/home/spiedrahita/simba")
 from legacy.old_scripts.simba.analog_discovery.mces import MCES  # noqa: E402
 
 
-def safe_mces_sim(smiles1: Optional[str], smiles2: Optional[str], default=np.nan):
+def safe_mces_sim(smiles1: str | None, smiles2: str | None, default=np.nan):
     if smiles1 is None or smiles2 is None:
         return default
 
@@ -898,7 +905,13 @@ if len(finite_distances) > 0:
     )
 
     fig, ax = plt.subplots(figsize=(3.5, 5))
-    ax.violinplot([finite_distances], positions=[1], showmeans=False, showmedians=False, showextrema=False)
+    ax.violinplot(
+        [finite_distances],
+        positions=[1],
+        showmeans=False,
+        showmedians=False,
+        showextrema=False,
+    )
     ax.boxplot([finite_distances], positions=[1], widths=0.18, showfliers=False)
     ax.set_xticks([1])
     ax.set_xticklabels([SCORING_METHOD], rotation=20, ha="right")
@@ -935,5 +948,3 @@ combined_results["norm_mces_violin_boxplot_file"] = norm_mces_plot_file
 
 save_results(combined_results)
 print("Saved methods:", list(combined_results["results_by_method"].keys()))
-
-
