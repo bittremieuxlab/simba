@@ -21,6 +21,7 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         """
         Custom Spectrum Transformer Encoder with optional metadata usage.
 
+
         Attributes
         ----------
         use_adduct: bool
@@ -50,6 +51,7 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         if self.use_encoders:
             metadata_hidden_dim = 32
             adduct_num_embeddings = len(ADDUCT_TO_MASS)
+            # adduct_num_embeddings = 32
             adduct_embedding_dim = 8
             self.adduct_embedding = nn.Embedding(
                 num_embeddings=adduct_num_embeddings,
@@ -154,6 +156,9 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         precursor_mass = torch.nan_to_num(
             precursor_mass, nan=0.0, posinf=0.0, neginf=0.0
         )
+        # normalization
+        precursor_mass = precursor_mass / 1000
+
         features.append(precursor_mass)
 
         if self.use_ion_mode:
@@ -172,30 +177,37 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         if self.use_adduct:
             adduct_raw = kwargs["adduct"].to(device)
 
-            # Case 1: one-hot or score vector, shape (batch_size, n_adducts)
-            if adduct_raw.dim() == 2:
+            # One-hot vectors: all-zero or non-finite rows are missing/masked.
+            if (
+                adduct_raw.ndim == 2
+                and adduct_raw.shape[1] == self.adduct_embedding.num_embeddings
+            ):
+                valid = torch.isfinite(adduct_raw).all(dim=1) & (
+                    adduct_raw.abs().sum(dim=1) > 0
+                )
                 adduct_idx = adduct_raw.argmax(dim=1).long()
-
-            # Case 2: already a scalar per sample, shape (batch_size,) or (batch_size, 1)
-            elif adduct_raw.dim() == 1:
-                adduct_idx = adduct_raw.long()
-            elif adduct_raw.dim() == 3 and adduct_raw.shape[-1] == 1:
-                adduct_idx = adduct_raw.view(batch_size).long()
             else:
-                adduct_idx = adduct_raw.view(batch_size).long()
+                # Scalar indices: -1 denotes missing; index 0 remains valid.
+                raw_idx = adduct_raw.reshape(batch_size)
+                valid = (
+                    torch.isfinite(raw_idx)
+                    & (raw_idx >= 0)
+                    & (raw_idx < self.adduct_embedding.num_embeddings)
+                    & (raw_idx == raw_idx.long())
+                )
+                adduct_idx = raw_idx.long()
 
-            adduct_idx = torch.clamp(
-                adduct_idx,
-                min=0,
-                max=self.adduct_embedding.num_embeddings - 1,
-            )
-
+            adduct_idx = adduct_idx.clamp(0, self.adduct_embedding.num_embeddings - 1)
             adduct_emb = self.adduct_embedding(adduct_idx)
             adduct_emb = torch.nan_to_num(adduct_emb, nan=0.0, posinf=0.0, neginf=0.0)
+            adduct_emb = torch.where(
+                valid.unsqueeze(-1), adduct_emb, torch.zeros_like(adduct_emb)
+            )
             features.append(adduct_emb)
         if self.use_ce:
             ce = kwargs["ce"].float().to(device).view(batch_size, 1)
             ce = torch.nan_to_num(ce, nan=0.0, posinf=0.0, neginf=0.0)
+            ce = ce / 100
             features.append(ce)
 
         if self.use_ion_activation:

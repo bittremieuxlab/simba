@@ -8,6 +8,7 @@ from omegaconf import DictConfig
 import simba.core.data.molecule_pairs
 import simba.core.data.spectrum
 from simba.utils.logger_setup import logger
+from simba.utils.plotting_spectrums import *
 from simba.workflows.inference import load_inference_data
 
 
@@ -19,7 +20,9 @@ sys.modules["simba.spectrum"] = simba.core.data.spectrum
 sys.modules["simba.spectrum_ext"] = simba.core.data.spectrum
 
 
-from omegaconf import OmegaConf  # noqa: E402
+from omegaconf import OmegaConf
+
+from simba.workflows.inference import *
 
 
 # -----------------------------------------------------------------------------
@@ -52,12 +55,16 @@ def get_pair_spectra(
 
 # @hydra.main(version_base=None, config_path="/home/spiedrahita/simba/simba/configs", config_name="config")
 def create_msn_levels(cfg: DictConfig):
+
+    NEW_MS_LEVEL_FOLDER_FORMAT = cfg.paths.checkpoint_dir
     """Hydra entry point for the metadata sensitivity analysis."""
     logger.info("Effective configuration:\n%s", OmegaConf.to_yaml(cfg))
 
     molecule_pairs_ed, molecule_pairs_mces, pair_distances = run_create_datasets(cfg)
 
     print("Df smiles: {molecule_pairs_mces.df_smiles}")
+
+    matched_indexes = []
 
     levels_available = [s.params["mslevel"] for s in molecule_pairs_mces.spectra]
     levels_available = np.unique(levels_available)
@@ -80,7 +87,7 @@ def create_msn_levels(cfg: DictConfig):
                     spec_1.params["mslevel"] == msn_level
                 ):
                     valid_rows.append(pair_index)
-            except Exception:
+            except:
                 print(f"Error processing molecule pair: {pair_index}")
             # print(f'Adducts: {adduct_0},{adduct_1}')
 

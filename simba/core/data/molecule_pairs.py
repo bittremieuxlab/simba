@@ -356,9 +356,9 @@ class MoleculePairsOpt(MolecularPairsSet):
         return molecule_pair
 
     def get_original_spectrum_from_unique_index(self, unique_index, pair):
-        return self.original_spectra[
-            self.get_original_index_from_unique_index(unique_index, pair)
-        ]
+            return self.original_spectra[
+                self.get_original_index_from_unique_index(unique_index, pair)
+            ]
 
     def get_original_index_from_unique_index(self, index, pair):
         """

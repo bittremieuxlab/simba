@@ -41,13 +41,13 @@ sys.path.insert(0, str(project_root))
 
 # We still use SIMBA utilities only for loading/preprocessing spectra and evaluation helpers.
 # The SIMBA neural model is NOT used in this notebook.
-from legacy.old_scripts.simba.analog_discovery.mces import MCES  # noqa: E402
-from simba.core.chemistry.similarity_metrics import (  # noqa: E402
+from legacy.old_scripts.simba.analog_discovery.mces import MCES
+from simba.core.chemistry.similarity_metrics import (
     MolecularSimilarityMetrics as GroundTruth,
 )
-from simba.core.data.preprocessor import Preprocessor  # noqa: E402
-from simba.utils.config_utils import get_config_path  # noqa: E402
-from simba.workflows.utils import load_spectra  # noqa: E402
+from simba.core.data.preprocessor import Preprocessor
+from simba.utils.config_utils import get_config_path
+from simba.workflows.utils import load_spectra
 
 
 try:
@@ -59,7 +59,7 @@ except ImportError as e:
     ) from e
 
 
-from pathlib import Path  # noqa: E402
+from pathlib import Path
 
 
 FIGURE_DIR = Path(".")
@@ -120,6 +120,8 @@ cfg.model.use_ion_activation = USE_METADATA
 cfg.model.features.use_only_protonized_adducts = False
 cfg.preprocessing = "tfs_auto"
 cfg.hardware.accelerator = "gpu"
+
+cfg.model.features.use_only_protonized_adducts
 
 # ## Input files
 
@@ -408,6 +410,8 @@ for i, q in enumerate(tqdm(query_matchms, desc="Scoring query spectra")):
     for j, r in enumerate(reference_matchms):
         ranking[i, j], n_matching_peaks[i, j] = score_modified_cosine(q, r)
 
+ranking.shape
+
 # The `ranking` matrix replaces SIMBA's ranking. Here, **larger values mean better matches**.
 
 
@@ -587,9 +591,9 @@ plt.grid(alpha=0.3)
 save_current_figure("normalized_mces_distance_boxplot.png")
 
 
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import seaborn as sns  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
 
 
 norm_mces_sims = [1 - m for m in mces_sims if m is not None]

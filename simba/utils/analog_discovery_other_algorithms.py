@@ -28,13 +28,13 @@ from tqdm.auto import tqdm
 project_root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(project_root))
 
-from legacy.old_scripts.simba.analog_discovery.mces import MCES  # noqa: E402
-from simba.core.chemistry.similarity_metrics import (  # noqa: E402
+from legacy.old_scripts.simba.analog_discovery.mces import MCES
+from simba.core.chemistry.similarity_metrics import (
     MolecularSimilarityMetrics as GroundTruth,
 )
-from simba.core.data.preprocessor import Preprocessor  # noqa: E402
-from simba.utils.config_utils import get_config_path  # noqa: E402
-from simba.workflows.utils import load_spectra  # noqa: E402
+from simba.core.data.preprocessor import Preprocessor
+from simba.utils.config_utils import get_config_path
+from simba.workflows.utils import load_spectra
 
 
 try:
