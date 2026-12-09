@@ -65,6 +65,9 @@ except ImportError:
 
 
 # %% Cell 10
+import os
+
+
 written_spectra_file = "/home/spiedrahita/simba/all_spectrums_reference.pkl"
 OPEN_REFERENCE_SPECTRA = False
 WRITE_REFERENCE_SPECTRA = False
@@ -138,7 +141,90 @@ parser.add_argument(
 parser.add_argument(
     "--library-densification", action="store_true", default=RUN_LIBRARY_DENSIFICATION
 )
+parser.add_argument(
+    "--tanimoto-prefilter",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Best-analog search (precision vs candidates): only evaluate reference compounds with Morgan "
+    "Tanimoto >= --tanimoto-threshold to the query. Disable with --no-tanimoto-prefilter.",
+)
+parser.add_argument(
+    "--top10-tanimoto-prefilter",
+    action=argparse.BooleanOptionalAction,
+    default=False,
+    help="Top-10 MCES evaluation (figure 4): skip MCES for pairs with Tanimoto below --tanimoto-threshold "
+    "and assign them normalized MCES distance 1. Off by default because it biases distances upward.",
+)
+parser.add_argument("--tanimoto-threshold", type=float, default=0.2)
+parser.add_argument(
+    "--precision-candidates",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Precision vs number of candidates: for each query find the best MCES analog in the whole "
+    "(analysis-eligible) reference library, then measure whether each method ranks it within its "
+    "top-k candidates, k = 1..--precision-max-candidates. Disable with --no-precision-candidates.",
+)
+parser.add_argument("--precision-max-candidates", type=int, default=100)
+parser.add_argument(
+    "--best-analog-max-pool",
+    type=int,
+    default=5000,
+    help="Per query and analysis, evaluate at most this many reference compounds (highest Tanimoto first) "
+    "when searching the best MCES analog; 0 = no cap.",
+)
+parser.add_argument("--best-analog-workers", type=int, default=16)
+parser.add_argument(
+    "--mces-workers",
+    type=int,
+    default=16,
+    help="Top-10 MCES evaluation (figure 4): number of pairs computed concurrently, each in its own "
+    "isolated worker exactly as before. 1 = the old serial behaviour.",
+)
+parser.add_argument(
+    "--mces-retry-workers",
+    type=int,
+    default=8,
+    help="Top-10 MCES: pairs that hit the RASCAL timeout under parallel load are run once more with "
+    "this many workers (less CPU contention), so borderline pairs behave as in a serial run. 0 = no retry.",
+)
+parser.add_argument(
+    "--compound-score",
+    choices=["median", "best"],
+    default="best",
+    help="How a reference compound is scored from its eligible spectra: 'best', the single "
+    "best-matching spectrum (default), or 'median' of their scores (original behaviour).",
+)
+parser.add_argument(
+    "--spectra-cache",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Cache the loaded reference spectra on disk (keyed by file path, size, mtime and config) so "
+    "later runs skip parsing the MGF. Disable with --no-spectra-cache.",
+)
+parser.add_argument(
+    "--mask-query-metadata",
+    nargs="*",
+    default=[],
+    choices=["ionization_method", "ion_activation", "ce"],
+    help="Metadata fields hidden from the SIMBA metadata model for the query spectra (encoded as missing, "
+    "as in training-time masking). Evaluation is unaffected.",
+)
+parser.add_argument(
+    "--mask-reference-metadata",
+    nargs="*",
+    default=[],
+    choices=["ionization_method", "ion_activation", "ce"],
+    help="As --mask-query-metadata, for the reference spectra.",
+)
 args = parser.parse_args()
+TANIMOTO_PREFILTER = args.tanimoto_prefilter
+TOP10_TANIMOTO_PREFILTER = args.top10_tanimoto_prefilter
+TANIMOTO_THRESHOLD = args.tanimoto_threshold
+PRECISION_MAX_CANDIDATES = (
+    max(1, args.precision_max_candidates) if args.precision_candidates else 0
+)
+if not 0 <= TANIMOTO_THRESHOLD <= 1:
+    parser.error("--tanimoto-threshold must be in [0, 1]")
 if args.modified_cosine:
     SCORING_METHODS.insert(0, "modified_cosine")
 VALID_SCORING_METHODS = set(SCORING_METHODS)
@@ -155,12 +241,19 @@ if min(args.n_query, args.n_reference) < 1:
 if FAST_MODE:
     SUFIX += f"_fast_q{args.n_query}_r{args.n_reference}"
 SUFIX += "_adduct_analysis_four_panels"
+if args.compound_score != "median":
+    SUFIX += f"_{args.compound_score}spectrum"
+if args.mask_query_metadata:
+    SUFIX += "_qmask_" + "-".join(sorted(args.mask_query_metadata))
+if args.mask_reference_metadata:
+    SUFIX += "_rmask_" + "-".join(sorted(args.mask_reference_metadata))
 SUFIX += "_with_cosine" if args.modified_cosine else "_simba_only"
 if args.library_densification:
     SUFIX += "_densification"
 TOP_K = 10
 RANDOM_SEED = 42
 OUTPUT_DIR = "/data/simba_files_/"
+FIGURE_DIR = "/data/paper_graphs/"  # figures (and their summary CSVs) go here; pickles/TSVs stay in OUTPUT_DIR
 if USE_TFS_SPECTRA:
     OUTPUT_PICKLE_FILE = os.path.join(
         OUTPUT_DIR, f"analog_discovery_simba_modified_cosine_results_tf_{SUFIX}.pkl"
@@ -280,12 +373,50 @@ cfg.model.features.use_only_protonized_adducts
 
 
 # %% Cell 25
+import hashlib
+import pickle
+
+
+def load_spectra_cached(file_name, cfg, **kwargs):
+    """load_spectra with an on-disk cache of its output (pickled spectra), so the MGF is parsed only once.
+    The key covers the file (absolute path, size, mtime), the loader arguments and the full config;
+    any change to them parses the file again. Disable with --no-spectra-cache."""
+    if not args.spectra_cache:
+        return load_spectra(file_name, cfg, **kwargs)
+    from omegaconf import OmegaConf
+
+    st = os.stat(file_name)
+    key = repr(
+        (
+            os.path.abspath(file_name),
+            st.st_size,
+            st.st_mtime_ns,
+            sorted(kwargs.items()),
+            OmegaConf.to_yaml(cfg, resolve=False),
+        )
+    )
+    digest = hashlib.sha256(key.encode()).hexdigest()[:20]
+    cache_dir = os.path.join(OUTPUT_DIR, "spectra_cache")
+    cache_file = os.path.join(cache_dir, f"{os.path.basename(file_name)}.{digest}.pkl")
+    if os.path.isfile(cache_file):
+        print(f"Loading cached spectra: {cache_file}", flush=True)
+        with open(cache_file, "rb") as f:
+            return pickle.load(f)
+    spectra = load_spectra(file_name, cfg, **kwargs)
+    os.makedirs(cache_dir, exist_ok=True)
+    with open(cache_file + ".tmp", "wb") as f:
+        pickle.dump(spectra, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(cache_file + ".tmp", cache_file)
+    print(f"Cached spectra: {cache_file}", flush=True)
+    return spectra
+
+
 if OPEN_REFERENCE_SPECTRA:
     with open(written_spectra_file, "rb") as f:
         data = pickle.load(f)
     all_spectrums_reference = data["all_spectrums_reference"]
 else:
-    all_spectrums_reference = load_spectra(
+    all_spectrums_reference = load_spectra_cached(
         reference_file,
         cfg,
         use_gnps_format=False,
@@ -316,6 +447,9 @@ print(f"Number of spectra loaded from query: {len(all_spectrums_query)}")
 
 
 # %% Cell 30
+from simba.core.data.preprocessor import Preprocessor
+
+
 pp = Preprocessor()
 
 
@@ -1728,45 +1862,139 @@ def score_modified_cosine_matrix(query_spectra, reference_spectra):
     }
 
 
+import multiprocessing as mp
+import resource
+from collections import Counter
+
 from rdkit.Chem import rdRascalMCES
 
 
+# Isolated MCES: each pair runs in a forked worker with a memory cap and a hard time limit,
+# so a pathological pair (huge molecules) can only lose its own score, never kill the run.
+MCES_MEMORY_GB = 8  # extra memory allowed per worker on top of what it inherits
+MCES_TIMEOUT_S = 10  # RASCAL timeout; the parent waits this plus MCES_GRACE_S
+MCES_GRACE_S = 5
+
+
+def _mces_outcome(smiles1, smiles2, threshold, timeout):
+    """RASCAL MCES of one pair, run inside a worker process; returns (outcome, similarity or None)."""
+    mol1, mol2 = Chem.MolFromSmiles(smiles1), Chem.MolFromSmiles(smiles2)
+    opts = rdRascalMCES.RascalOptions()
+    opts.similarityThreshold = threshold
+    opts.returnEmptyMCES = True
+    opts.timeout = int(timeout)
+    # Capture RDKit's log: RASCAL gives up on pairs with too many matching bond pairs and then
+    # returns an empty MCES with similarity 0, which is indistinguishable from a genuine 0.
+    import io
+    import sys
+
+    from rdkit import rdBase
+
+    rdBase.LogToPythonStderr()
+    sys.stderr = captured = (
+        io.StringIO()
+    )  # worker-only; the parent's stderr is untouched
+    results = rdRascalMCES.FindMCES(mol1, mol2, opts)
+    if "Too many matching bond pairs" in captured.getvalue():
+        return ("too_many_bond_pairs", None)
+    if not results:
+        return ("no_result", None)
+    r = results[0]
+    if r.timedOut:
+        return ("timeout", None)
+    if r.tier1Sim < threshold or r.tier2Sim < threshold:
+        # Only an upper bound is known for rejected pairs; never report it as the similarity.
+        return ("below_threshold", None)
+    return ("ok", r.similarity)
+
+
+def _mces_pool_worker(conn, threshold, timeout, mem_gb):
+    """Persistent worker: same memory cap as _mces_worker, then one _mces_outcome per received pair."""
+    with open("/proc/self/statm") as fh:
+        current = int(fh.read().split()[0]) * resource.getpagesize()
+    limit = current + int(mem_gb * 1024**3)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    while True:
+        pair = conn.recv()
+        if pair is None:
+            break
+        try:
+            conn.send(_mces_outcome(pair[0], pair[1], threshold, timeout))
+        except MemoryError:
+            conn.send(("memory_cap", None))
+            break  # the parent replaces this worker
+        except Exception:
+            conn.send(("error", None))
+    conn.close()
+
+
+def _mces_worker(smiles1, smiles2, threshold, timeout, mem_gb, conn):
+    try:
+        with open("/proc/self/statm") as fh:
+            current = int(fh.read().split()[0]) * resource.getpagesize()
+        limit = current + int(mem_gb * 1024**3)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        conn.send(_mces_outcome(smiles1, smiles2, threshold, timeout))
+    except MemoryError:
+        try:
+            conn.send(("memory_cap", None))
+        except Exception:
+            pass
+    except BaseException:
+        try:
+            conn.send(("error", None))
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
 class MCES:
+    outcomes = Counter()  # tally of outcomes, reset per evaluated method
+
     @staticmethod
-    def calculate_mces_sim(smiles1, smiles2, similarity_threshold=0.0):
-        ad1 = Chem.MolFromSmiles(smiles1)
-        ad2 = Chem.MolFromSmiles(smiles2)
-
-        if ad1 is None or ad2 is None:
+    def calculate_mces_sim(
+        smiles1,
+        smiles2,
+        similarity_threshold=0.0,
+        timeout=MCES_TIMEOUT_S,
+        mem_gb=MCES_MEMORY_GB,
+        grace=MCES_GRACE_S,
+    ):
+        mol1, mol2 = Chem.MolFromSmiles(smiles1), Chem.MolFromSmiles(smiles2)
+        if mol1 is None or mol2 is None:
+            MCES.outcomes["invalid_smiles"] += 1
             return None
-
-        opts = rdRascalMCES.RascalOptions()
-        opts.similarityThreshold = similarity_threshold
-        opts.returnEmptyMCES = True
-        opts.timeout = 10
-        results = rdRascalMCES.FindMCES(ad1, ad2, opts)
-
-        if not results:
-            return None
-
-        result = results[0]
-
-        # Rejected by Tier 1
-        if result.tier1Sim < similarity_threshold:
-            return result.tier1Sim  # or similarity_threshold
-
-        # Rejected by Tier 2
-        if result.tier2Sim < similarity_threshold:
-            return result.tier2Sim  # or similarity_threshold
-
-        # MCES was calculated
-        if result.timedOut:
-            return None  # Not guaranteed to be exact
-
-        return result.similarity
+        ctx = mp.get_context(
+            "fork"
+        )  # not 'spawn': spawn would re-run this whole script per call
+        recv, send = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_mces_worker,
+            daemon=True,
+            args=(smiles1, smiles2, similarity_threshold, timeout, mem_gb, send),
+        )
+        proc.start()
+        send.close()
+        try:
+            if recv.poll(timeout + grace):
+                outcome, value = recv.recv()
+            else:
+                outcome, value = "hard_timeout", None
+        except (EOFError, OSError):
+            # Worker died without reporting (e.g. killed by the allocator under the memory cap).
+            outcome, value = "worker_died", None
+        finally:
+            if proc.is_alive():
+                proc.kill()
+            proc.join()
+            recv.close()
+        MCES.outcomes[outcome] += 1
+        return value
 
 
 import numpy as np
+from rdkit import Chem
 
 
 def safe_mces_sim(smiles1, smiles2, default=np.nan):
@@ -1785,6 +2013,202 @@ def safe_mces_sim(smiles1, smiles2, default=np.nan):
     except Exception as e:
         print("MCES failed:", smiles1, smiles2, e)
         return default
+
+
+import functools
+
+from rdkit import DataStructs
+from rdkit.Chem import rdFingerprintGenerator
+
+
+_MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+
+
+@functools.lru_cache(maxsize=200000)
+def _morgan_fingerprint(smiles):
+    mol = Chem.MolFromSmiles(str(smiles)) if smiles is not None else None
+    return None if mol is None else _MORGAN_GENERATOR.GetFingerprint(mol)
+
+
+def prefiltered_mces_sim(smiles1, smiles2):
+    """MCES similarity, skipping pairs whose Morgan Tanimoto is below TANIMOTO_THRESHOLD.
+    Skipped pairs get similarity 0 (normalized MCES distance 1): such dissimilar pairs are not
+    analogs, so they never decide the lowest distance of a query at the analog thresholds."""
+    if TOP10_TANIMOTO_PREFILTER:
+        fp1, fp2 = _morgan_fingerprint(smiles1), _morgan_fingerprint(smiles2)
+        if (
+            fp1 is not None
+            and fp2 is not None
+            and DataStructs.TanimotoSimilarity(fp1, fp2) < TANIMOTO_THRESHOLD
+        ):
+            MCES.outcomes["tanimoto_skip"] += 1
+            return 0.0
+    key = (smiles1, smiles2)
+    if key in _MCES_PRECOMPUTED:
+        return _MCES_PRECOMPUTED[key]
+    return safe_mces_sim(smiles1, smiles2)
+
+
+# Top-10 MCES values computed in parallel ahead of the serial loop. Each pair runs exactly as in
+# MCES.calculate_mces_sim (same isolated _mces_worker, threshold, RASCAL timeout, hard limit and memory cap);
+# the only difference is that up to MCES_WORKERS pairs run at the same time. Each pair is computed once per
+# run, like the lru_cache on safe_mces_sim, and its outcome is counted when first computed.
+_MCES_PRECOMPUTED = {}
+MCES_WORKERS = max(1, int(args.mces_workers))
+MCES_RETRY_WORKERS = max(0, int(args.mces_retry_workers))
+
+
+def _parallel_mces(
+    pairs,
+    n_workers,
+    threshold=0.0,
+    timeout=MCES_TIMEOUT_S,
+    mem_gb=MCES_MEMORY_GB,
+    grace=MCES_GRACE_S,
+    desc="MCES",
+    recycle_after=500,
+):
+    """Run _mces_outcome for many pairs on n_workers persistent forked workers (forking the large parent
+    once per worker instead of once per pair). Per pair: the same hard limit (timeout + grace, after which the
+    worker is killed and the pair is a 'hard_timeout'), the same memory cap, and 'worker_died' if a worker
+    dies without answering. Workers are replaced after a kill or crash and recycled every recycle_after pairs."""
+    import time
+    from collections import deque
+    from multiprocessing.connection import wait as mp_wait
+
+    ctx = mp.get_context("fork")
+    pending, results = deque(pairs), {}
+    slots = []  # dicts: conn, proc, pair, deadline, done
+
+    def start():
+        parent, child = ctx.Pipe(duplex=True)
+        proc = ctx.Process(
+            target=_mces_pool_worker,
+            args=(child, threshold, timeout, mem_gb),
+            daemon=True,
+        )
+        proc.start()
+        child.close()
+        return {"conn": parent, "proc": proc, "pair": None, "deadline": None, "done": 0}
+
+    def stop(slot, kill):
+        try:
+            if not kill:
+                slot["conn"].send(None)
+        except (OSError, BrokenPipeError):
+            pass
+        if kill and slot["proc"].is_alive():
+            slot["proc"].kill()
+        slot["proc"].join(timeout=None if kill else 5)
+        if slot["proc"].is_alive():
+            slot["proc"].kill()
+            slot["proc"].join()
+        slot["conn"].close()
+
+    def assign(slot):
+        if slot["done"] >= recycle_after:
+            stop(slot, kill=False)
+            slot.update(start())
+        slot["pair"] = pending.popleft()
+        slot["conn"].send(slot["pair"])
+        slot["deadline"] = time.monotonic() + timeout + grace
+
+    with tqdm(total=len(pending), desc=desc) as bar:
+
+        def finish(slot, outcome, value):
+            results[slot["pair"]] = (outcome, value)
+            slot["pair"] = None
+            slot["done"] += 1
+            bar.update(1)
+
+        for _ in range(min(n_workers, len(pending))):
+            slots.append(start())
+        for slot in slots:
+            if pending:
+                assign(slot)
+        while any(slot["pair"] is not None for slot in slots):
+            busy = [slot for slot in slots if slot["pair"] is not None]
+            next_deadline = min(slot["deadline"] for slot in busy)
+            ready = set(
+                mp_wait(
+                    [slot["conn"] for slot in busy],
+                    timeout=max(0.0, next_deadline - time.monotonic()),
+                )
+            )
+            now = time.monotonic()
+            for slot in busy:
+                if slot["conn"] in ready:
+                    try:
+                        outcome, value = slot["conn"].recv()
+                    except (EOFError, OSError):
+                        outcome, value = "worker_died", None
+                    finish(slot, outcome, value)
+                    if outcome in ("worker_died", "memory_cap"):
+                        stop(slot, kill=True)
+                        slot.update(start())
+                elif now >= slot["deadline"]:
+                    finish(slot, "hard_timeout", None)
+                    stop(slot, kill=True)
+                    slot.update(start())
+                else:
+                    continue
+                if pending:
+                    assign(slot)
+        for slot in slots:
+            stop(slot, kill=False)
+    return results
+
+
+def precompute_top10_mces(top_retrieved_spectra, query_spectra, desc):
+    """Compute, in parallel, the MCES of every new valid (retrieved, query) SMILES pair that
+    prefiltered_mces_sim would send to RASCAL, and store it for prefiltered_mces_sim."""
+    if MCES_WORKERS <= 1:
+        return
+    todo, seen = [], set()
+    for group, query in zip(top_retrieved_spectra, query_spectra):
+        smiles2 = query.params.get("smiles")
+        for retrieved in group:
+            smiles1 = retrieved.params.get("smiles")
+            key = (smiles1, smiles2)
+            if key in seen or key in _MCES_PRECOMPUTED:
+                continue
+            seen.add(key)
+            if not (isinstance(smiles1, str) and isinstance(smiles2, str)):
+                continue  # left to the serial path (returns the default)
+            if (
+                Chem.MolFromSmiles(smiles1) is None
+                or Chem.MolFromSmiles(smiles2) is None
+            ):
+                continue  # left to the serial path (prints and returns the default)
+            if TOP10_TANIMOTO_PREFILTER:
+                fp1, fp2 = _morgan_fingerprint(smiles1), _morgan_fingerprint(smiles2)
+                if (
+                    fp1 is not None
+                    and fp2 is not None
+                    and DataStructs.TanimotoSimilarity(fp1, fp2) < TANIMOTO_THRESHOLD
+                ):
+                    continue  # skipped (and counted) by prefiltered_mces_sim
+            todo.append(key)
+    if not todo:
+        return
+    results = _parallel_mces(todo, MCES_WORKERS, desc=f"Parallel MCES for {desc}")
+    retry = [
+        key
+        for key, (outcome, _) in results.items()
+        if outcome in ("timeout", "hard_timeout")
+    ]
+    if retry and MCES_RETRY_WORKERS > 0:
+        results.update(
+            _parallel_mces(
+                retry,
+                MCES_RETRY_WORKERS,
+                desc=f"Retrying {len(retry)} timed-out pairs for {desc}",
+            )
+        )
+    for key in todo:
+        outcome, value = results[key]
+        MCES.outcomes[outcome] += 1
+        _MCES_PRECOMPUTED[key] = value
 
 
 def compute_norm_mces_distances_for_method(
@@ -1861,11 +2285,13 @@ def compute_norm_mces_distances_for_method(
     similarity, select the retrieved candidate with the highest MCES similarity,
     and convert it to a normalized distance as 1 - similarity.
     """
+    MCES.outcomes.clear()
     top_retrieved_spectra = method_result["spectrums_k_retrieved"]
+    precompute_top10_mces(top_retrieved_spectra, query_spectra, method_name)
 
     mces_k_retrieved = [
         [
-            safe_mces_sim(
+            prefiltered_mces_sim(
                 retrieved_spectrum.params.get("smiles"),
                 query_spectrum.params.get("smiles"),
             )
@@ -1901,6 +2327,13 @@ def compute_norm_mces_distances_for_method(
         norm_mces_distances.append(1.0 - best_sim)
 
     norm_mces_distances = np.asarray(norm_mces_distances, dtype=float)
+    # Lowest normalized MCES distance among the first k candidates (column k-1); NaN until a valid candidate.
+    k_max = max((len(g) for g in mces_k_retrieved), default=0)
+    sims = np.full((len(mces_k_retrieved), k_max), np.nan)
+    for i, group in enumerate(mces_k_retrieved):
+        sims[i, : len(group)] = np.asarray(group, dtype=float)
+    best_norm_mces_at_k = 1.0 - np.fmax.accumulate(sims, axis=1) if k_max else sims
+    print(f"MCES outcomes for {method_name}: {dict(MCES.outcomes)}", flush=True)
 
     return {
         "mces_k_retrieved": mces_k_retrieved,
@@ -1908,6 +2341,8 @@ def compute_norm_mces_distances_for_method(
         "best_mces_sims": best_mces_sims,
         "norm_mces_distances": norm_mces_distances,
         "n_valid": int(np.isfinite(norm_mces_distances).sum()),
+        "best_norm_mces_at_k": best_norm_mces_at_k,
+        "mces_outcomes": dict(MCES.outcomes),
     }
 
 
@@ -1938,8 +2373,117 @@ for i, spectrum in enumerate(all_spectrums_reference):
 groups = [np.asarray(v, dtype=int) for v in compound_groups.values()]
 
 
+_group_of_reference = np.full(len(all_spectrums_reference), -1, dtype=np.int64)
+for _gi, _group in enumerate(groups):
+    _group_of_reference[_group] = _gi
+_grouped_references = np.flatnonzero(_group_of_reference >= 0)
+_adduct_masks = {}
+
+
+def _adduct_mask(kind, adduct=None):
+    """Cached reference-adduct masks, built with the same comparisons as retrieve_reference."""
+    key = (kind, adduct)
+    if key not in _adduct_masks:
+        if kind == "known":
+            _adduct_masks[key] = reference_adducts != None
+        elif kind == "protonated":
+            _adduct_masks[key] = reference_adducts == "[M+H]+"
+        else:
+            _adduct_masks[key] = reference_adducts == adduct
+    return _adduct_masks[key]
+
+
+def _eligibility(row_finite, adduct, analysis, library_mask):
+    eligible = row_finite.copy()
+    if library_mask is not None:
+        eligible &= library_mask
+    if analysis != "all_adducts":
+        eligible &= _adduct_mask("known") & (adduct is not None)
+        if analysis == "non_protonated_to_protonated":
+            eligible &= (adduct != "[M+H]+") & _adduct_mask("protonated")
+        else:
+            eligible &= (
+                _adduct_mask("same", adduct)
+                if analysis == "same_adduct"
+                else ~_adduct_mask("same", adduct)
+            )
+    return eligible
+
+
+def retrieve_many(ranking, analyses, library_mask=None):
+    """Vectorized retrieve() for several analyses at once; output identical to retrieve_reference.
+
+    Per query, the scores of all grouped references are sorted once by (compound group, score,
+    reference index). For each analysis the eligible entries keep that order, so each group's
+    median is read from its middle element(s) (as np.median: the mean of the two middle values for
+    even counts) and its best spectrum is the lowest reference index among the maximal scores (as
+    np.argmax). Groups are then ordered by decreasing median, ties by group index (as the stable
+    Python sort)."""
+    out = {a: ([], [], [], [], []) for a in analyses}
+    for row, adduct in zip(ranking, query_adducts):
+        row = np.asarray(row)
+        row_finite = np.isfinite(row)
+        base = _grouped_references[row_finite[_grouped_references]]
+        values = row[base].astype(np.float64)
+        segments = _group_of_reference[base]
+        order = np.lexsort((base, values, segments))
+        base, values, segments = base[order], values[order], segments[order]
+        for analysis in analyses:
+            top_spectra, top_scores, top_indices, counts, ranked_groups = out[analysis]
+            eligible = _eligibility(row_finite, adduct, analysis, library_mask)
+            counts.append(int(eligible.sum()))
+            keep = eligible[base]
+            pos, val, seg = base[keep], values[keep], segments[keep]
+            if pos.size == 0:
+                ranked_groups.append(np.array([], dtype=int))
+                top_scores.append(np.array([], dtype=float))
+                top_indices.append(np.array([], dtype=int))
+                top_spectra.append([])
+                continue
+            new_segment = np.r_[True, seg[1:] != seg[:-1]]
+            starts = np.flatnonzero(new_segment)
+            sizes = np.diff(np.r_[starts, pos.size])
+            mid = starts + sizes // 2
+            if args.compound_score == "best":
+                medians = val[
+                    starts + sizes - 1
+                ]  # highest score in the group (values sorted ascending)
+            else:
+                medians = np.where(
+                    sizes % 2 == 1, val[mid], (val[mid - 1] + val[mid]) / 2.0
+                )
+            new_run = new_segment | np.r_[True, val[1:] != val[:-1]]
+            run_start = np.maximum.accumulate(np.where(new_run, np.arange(pos.size), 0))
+            best_pos = pos[run_start[starts + sizes - 1]]
+            group_ids = seg[starts]
+            ranked = np.lexsort((group_ids, -medians))
+            selected = ranked[:TOP_K]
+            ranked_groups.append(
+                group_ids[ranked[:PRECISION_MAX_CANDIDATES]].astype(int)
+            )
+            top_scores.append(medians[selected].astype(float))
+            top_indices.append(best_pos[selected].astype(int))
+            top_spectra.append([all_spectrums_reference[i] for i in top_indices[-1]])
+    return {
+        a: {
+            "spectrums_k_retrieved": v[0],
+            "sim_k_retrieved": v[1],
+            "arg_max_k10": v[2],
+            "eligible_reference_counts": v[3],
+            "retrieved_counts": [len(x) for x in v[2]],
+            "ranked_group_ids": v[4],
+        }
+        for a, v in out.items()
+    }
+
+
 def retrieve(ranking, analysis, library_mask=None):
-    top_spectra, top_scores, top_indices, counts = [], [], [], []
+    return retrieve_many(ranking, [analysis], library_mask=library_mask)[analysis]
+
+
+def retrieve_reference(ranking, analysis, library_mask=None):
+    """Original (slow) implementation, kept as the reference for retrieve_many."""
+    top_spectra, top_scores, top_indices, counts, ranked_groups = [], [], [], [], []
     for row, adduct in zip(ranking, query_adducts):
         eligible = np.isfinite(row)
         if library_mask is not None:
@@ -1956,15 +2500,21 @@ def retrieve(ranking, analysis, library_mask=None):
                 )
         counts.append(int(eligible.sum()))
         candidates = []
-        for group in groups:
+        for gi, group in enumerate(groups):
             idx = group[eligible[group]]
             if idx.size:
                 scores = row[idx]
-                candidates.append(
-                    (float(np.median(scores)), int(idx[np.argmax(scores)]))
+                score = (
+                    float(np.max(scores))
+                    if args.compound_score == "best"
+                    else float(np.median(scores))
                 )
+                candidates.append((score, int(idx[np.argmax(scores)]), gi))
         candidates.sort(key=lambda x: x[0], reverse=True)
         selected = candidates[:TOP_K]
+        ranked_groups.append(
+            np.array([x[2] for x in candidates[:PRECISION_MAX_CANDIDATES]], dtype=int)
+        )
         top_scores.append(np.array([x[0] for x in selected], dtype=float))
         top_indices.append(np.array([x[1] for x in selected], dtype=int))
         top_spectra.append([all_spectrums_reference[x[1]] for x in selected])
@@ -1974,6 +2524,7 @@ def retrieve(ranking, analysis, library_mask=None):
         "arg_max_k10": top_indices,
         "eligible_reference_counts": counts,
         "retrieved_counts": [len(x) for x in top_indices],
+        "ranked_group_ids": ranked_groups,
     }
 
 
@@ -2017,6 +2568,10 @@ combined_results = {
     "reference_adducts": reference_adducts,
     "scoring_methods": SCORING_METHODS,
     "top_k": TOP_K,
+    "tanimoto_prefilter": TANIMOTO_PREFILTER,
+    "top10_tanimoto_prefilter": TOP10_TANIMOTO_PREFILTER,
+    "tanimoto_threshold": TANIMOTO_THRESHOLD,
+    "compound_score": args.compound_score,
     "model_checkpoints": {
         "simba_baseline": baseline_model_location,
         "simba_metadata": model_location,
@@ -2079,17 +2634,38 @@ for method in SCORING_METHODS:
             device="cpu",
             cache_embeddings=True,
         )
-        result = (score_simba_new_ranking if USE_NEW_RANKING else score_simba)(
-            all_spectrums_query, all_spectrums_reference
-        )
+        # Optionally hide metadata fields from the metadata model (encoded as missing); restored right after scoring.
+        _masked = []
+        if method == "simba_metadata":
+            for _spectra, _fields in (
+                (all_spectrums_query, args.mask_query_metadata),
+                (all_spectrums_reference, args.mask_reference_metadata),
+            ):
+                for _s in _spectra:
+                    for _f in _fields:
+                        _masked.append((_s, _f, getattr(_s, _f, None)))
+                        setattr(_s, _f, None)
+            if _masked:
+                print(
+                    f"Masked for simba_metadata: query={args.mask_query_metadata} reference={args.mask_reference_metadata}",
+                    flush=True,
+                )
+        try:
+            result = (score_simba_new_ranking if USE_NEW_RANKING else score_simba)(
+                all_spectrums_query, all_spectrums_reference
+            )
+        finally:
+            for _s, _f, _v in _masked:
+                setattr(_s, _f, _v)
         simba_model = None
     else:
         result = score_modified_cosine_matrix(
             all_spectrums_query, all_spectrums_reference
         )
     ranking = np.asarray(result["ranking"])
+    retrievals = retrieve_many(ranking, ADDUCT_ANALYSES)
     for analysis in ADDUCT_ANALYSES:
-        retrieval = retrieve(ranking, analysis)
+        retrieval = retrievals[analysis]
         evaluation = compute_norm_mces_distances_for_method(
             f"{method}/{analysis}", retrieval, all_spectrums_query
         )
@@ -2224,7 +2800,7 @@ def plot_figure4(results, output, paired_only=False, show=False):
             raw = arrays[condition, method]
             valid = np.isfinite(raw)
             values = raw[valid & common[condition]] if paired_only else raw[valid]
-            labels.append(f"{label}\n(n={len(values)})")
+            labels.append(label)
             if len(values) >= 2 and np.ptp(values) > 0:
                 violin = ax.violinplot(
                     [values], positions=[pos], widths=0.78, showextrema=False
@@ -2392,7 +2968,373 @@ def plot_densification(results, output, simulated=False):
         writer.writerows(rows)
 
 
-output = Path(OUTPUT_PICKLE_FILE).with_suffix("")
+# ---------------------------------------------------------------------------
+# Best MCES analog in the whole reference library (precision vs number of candidates)
+# ---------------------------------------------------------------------------
+import time
+from collections import deque
+from multiprocessing.connection import wait as _mp_wait
+
+
+BEST_ANALOG_EPS = 1e-6  # similarity tolerance for ties with the best analog
+
+
+def _rascal_similarity(mol1, smiles2, threshold, timeout, captured):
+    mol2 = Chem.MolFromSmiles(smiles2) if smiles2 else None
+    if mol2 is None:
+        return "invalid_smiles", None
+    opts = rdRascalMCES.RascalOptions()
+    opts.similarityThreshold = float(threshold)
+    opts.returnEmptyMCES = True
+    opts.timeout = int(timeout)
+    captured.seek(0)
+    captured.truncate(0)
+    results = rdRascalMCES.FindMCES(mol1, mol2, opts)
+    if "Too many matching bond pairs" in captured.getvalue():
+        return "too_many_bond_pairs", None
+    if not results:
+        return "below_threshold", None
+    r = results[0]
+    if r.timedOut:
+        return "timeout", None
+    if r.tier1Sim < threshold or r.tier2Sim < threshold:
+        return "below_threshold", None
+    return "ok", float(r.similarity)
+
+
+def _best_analog_worker(conn, mem_gb, timeout):
+    """Persistent worker: for each task, scan candidates in order with a running-best RASCAL threshold,
+    streaming one (position, status, similarity) message per candidate so the parent can resume after a crash."""
+    try:
+        with open("/proc/self/statm") as fh:
+            current = int(fh.read().split()[0]) * resource.getpagesize()
+        limit = current + int(mem_gb * 1024**3)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        import io
+        import sys
+
+        from rdkit import rdBase
+
+        rdBase.LogToPythonStderr()
+        sys.stderr = captured = io.StringIO()
+        while True:
+            task = conn.recv()
+            if task is None:
+                break
+            query_smiles, smiles_list, best = task
+            mol1 = Chem.MolFromSmiles(query_smiles) if query_smiles else None
+            for pos, smiles2 in enumerate(smiles_list):
+                try:
+                    if mol1 is None:
+                        status, sim = "invalid_smiles", None
+                    else:
+                        status, sim = _rascal_similarity(
+                            mol1,
+                            smiles2,
+                            max(best - BEST_ANALOG_EPS, 0.0),
+                            timeout,
+                            captured,
+                        )
+                except MemoryError:
+                    status, sim = "memory_cap", None
+                except Exception:
+                    status, sim = "error", None
+                if sim is not None and sim > best:
+                    best = sim
+                conn.send((pos, status, sim))
+            conn.send(None)
+    except (EOFError, OSError, KeyboardInterrupt):
+        pass
+    finally:
+        conn.close()
+
+
+def _run_best_analog_search(
+    tasks, n_workers, timeout=MCES_TIMEOUT_S, grace=MCES_GRACE_S, mem_gb=MCES_MEMORY_GB
+):
+    """tasks: list of (key, query_smiles, [(group_id, smiles), ...]). Returns {key: state} with the best
+    similarity, all evaluated similarities and outcome counts. Crashed/hung candidates are recorded and skipped."""
+    ctx = mp.get_context("fork")
+    state = {
+        key: {"best": -1.0, "sims": {}, "outcomes": Counter()} for key, _, _ in tasks
+    }
+    pending = deque((key, q, items, 0) for key, q, items in tasks if items)
+    done_empty = sum(1 for _, _, items in tasks if not items)
+    progress = tqdm(
+        total=len(tasks), desc="Best MCES analog search", initial=done_empty
+    )
+
+    class Slot:
+        pass
+
+    def spawn(slot):
+        parent_conn, child_conn = ctx.Pipe()
+        slot.proc = ctx.Process(
+            target=_best_analog_worker, args=(child_conn, mem_gb, timeout), daemon=True
+        )
+        slot.proc.start()
+        child_conn.close()
+        slot.conn = parent_conn
+        slot.task = None
+
+    def assign(slot):
+        if not pending:
+            slot.task = None
+            return
+        key, qs, items, offset = pending.popleft()
+        slot.task = (key, qs, items)
+        slot.next = offset
+        slot.last = time.monotonic()
+        slot.conn.send((qs, [smi for _, smi in items[offset:]], state[key]["best"]))
+
+    def record(key, gid, status, sim):
+        st = state[key]
+        st["outcomes"][status] += 1
+        if sim is not None:
+            st["sims"][gid] = sim
+            st["best"] = max(st["best"], sim)
+
+    def fail(slot, outcome):
+        key, qs, items = slot.task
+        record(key, items[slot.next][0], outcome, None)
+        try:
+            slot.proc.kill()
+        except Exception:
+            pass
+        slot.proc.join()
+        slot.conn.close()
+        if slot.next + 1 < len(items):
+            pending.appendleft((key, qs, items, slot.next + 1))
+        else:
+            progress.update(1)
+        spawn(slot)
+        assign(slot)
+
+    slots = []
+    for _ in range(max(1, min(n_workers, len(pending)))):
+        slot = Slot()
+        spawn(slot)
+        assign(slot)
+        slots.append(slot)
+    while any(s.task for s in slots):
+        active = [s for s in slots if s.task]
+        ready = set(_mp_wait([s.conn for s in active], timeout=1.0))
+        now = time.monotonic()
+        for slot in active:
+            if slot.conn in ready:
+                try:
+                    while slot.task and slot.conn.poll():
+                        msg = slot.conn.recv()
+                        if msg is None:
+                            progress.update(1)
+                            assign(slot)
+                        else:
+                            pos, status, sim = msg
+                            key, _, items = slot.task
+                            record(key, items[slot.next][0], status, sim)
+                            slot.next += 1
+                            slot.last = time.monotonic()
+                except (EOFError, OSError):
+                    fail(slot, "worker_died")
+            elif now - slot.last > timeout + grace:
+                fail(slot, "hard_timeout")
+    for slot in slots:
+        try:
+            slot.conn.send(None)
+        except Exception:
+            pass
+        slot.proc.join(timeout=5)
+        if slot.proc.is_alive():
+            slot.proc.kill()
+    progress.close()
+    return state
+
+
+_GROUP_ELIGIBILITY_CACHE = {}
+
+
+def _group_eligibility(analysis, adduct, group_of, n_groups):
+    _cache = _GROUP_ELIGIBILITY_CACHE
+    key = (analysis, adduct)
+    if key not in _cache:
+        if analysis == "all_adducts":
+            spec = np.ones(len(reference_adducts), dtype=bool)
+        elif adduct is None:
+            spec = np.zeros(len(reference_adducts), dtype=bool)
+        else:
+            spec = reference_adducts != None
+            if analysis == "non_protonated_to_protonated":
+                spec &= (adduct != "[M+H]+") & (reference_adducts == "[M+H]+")
+            elif analysis == "same_adduct":
+                spec &= reference_adducts == adduct
+            else:
+                spec &= reference_adducts != adduct
+        spec &= group_of >= 0
+        _cache[key] = np.bincount(group_of[spec], minlength=n_groups) > 0
+    return _cache[key]
+
+
+def find_best_analogs(analyses, max_pool=5000, n_workers=16):
+    """Best MCES analog per query and analysis, over all eligible reference compounds.
+    Candidates are compounds (same grouping as retrieval). With the Tanimoto prefilter on, only compounds
+    with Morgan Tanimoto >= TANIMOTO_THRESHOLD are evaluated; they are scanned by decreasing Tanimoto
+    (at most max_pool) with RASCAL's threshold set to the best similarity found so far, so most candidates are
+    rejected by RASCAL's cheap upper bounds. Pruned candidates are below the final best, so they cannot tie it."""
+    n_groups = len(groups)
+    group_of = np.full(len(all_spectrums_reference), -1, dtype=int)
+    for gi, g in enumerate(groups):
+        group_of[g] = gi
+    group_smiles = [get_spectrum_smiles(all_spectrums_reference[g[0]]) for g in groups]
+    fps = [
+        _morgan_fingerprint(smi)
+        for smi in tqdm(group_smiles, desc="Reference fingerprints")
+    ]
+    valid_fp = np.array([fp is not None for fp in fps])
+    fp_index = np.flatnonzero(valid_fp)
+    fp_list = [fps[i] for i in fp_index]
+    tasks, pool_sizes = [], {}
+    for qi, (query, adduct) in enumerate(
+        tqdm(list(zip(all_spectrums_query, query_adducts)), desc="Candidate pools")
+    ):
+        qsmi = get_spectrum_smiles(query)
+        qfp = _morgan_fingerprint(qsmi)
+        tan = np.full(n_groups, -1.0)
+        if qfp is not None:
+            tan[fp_index] = DataStructs.BulkTanimotoSimilarity(qfp, fp_list)
+        for analysis in analyses:
+            mask = _group_eligibility(analysis, adduct, group_of, n_groups) & valid_fp
+            if TANIMOTO_PREFILTER:
+                mask &= tan >= TANIMOTO_THRESHOLD
+            pool = np.flatnonzero(mask) if qfp is not None else np.array([], dtype=int)
+            pool = pool[np.argsort(-tan[pool], kind="stable")]
+            if max_pool:
+                pool = pool[:max_pool]
+            pool_sizes[analysis, qi] = len(pool)
+            tasks.append(
+                ((analysis, qi), qsmi, [(int(g), group_smiles[g]) for g in pool])
+            )
+    print(
+        f"Best-analog search: {len(tasks):,} query/analysis tasks, {sum(pool_sizes.values()):,} candidate compounds "
+        f"(Tanimoto prefilter={TANIMOTO_PREFILTER}, threshold={TANIMOTO_THRESHOLD}, max pool={max_pool})",
+        flush=True,
+    )
+    state = _run_best_analog_search(tasks, n_workers)
+    out = {}
+    for analysis in analyses:
+        best_sim, ties, outcomes = [], [], Counter()
+        for qi in range(len(all_spectrums_query)):
+            st = state[analysis, qi]
+            outcomes.update(st["outcomes"])
+            b = st["best"] if st["best"] >= 0 else np.nan
+            best_sim.append(b)
+            ties.append(
+                sorted(
+                    g
+                    for g, v in st["sims"].items()
+                    if np.isfinite(b) and v >= b - BEST_ANALOG_EPS
+                )
+            )
+        out[analysis] = {
+            "best_sim": np.asarray(best_sim, dtype=float),
+            "best_norm_mces_distance": 1.0 - np.asarray(best_sim, dtype=float),
+            "best_group_ids": ties,
+            "pool_size": np.array(
+                [pool_sizes[analysis, qi] for qi in range(len(all_spectrums_query))]
+            ),
+            "outcomes": dict(outcomes),
+        }
+        print(
+            f"Best analog [{analysis}]: defined for {int(np.isfinite(out[analysis]['best_sim']).sum())}/"
+            f"{len(best_sim)} queries; outcomes {dict(outcomes)}",
+            flush=True,
+        )
+    return out
+
+
+def add_best_analog_ranks(results):
+    """Rank (1-based) of the first candidate tying the query's best analog, per method and analysis; inf if not in the top-N."""
+    for analysis, best in results["best_analog"].items():
+        for method, res in results["results_by_analysis"].get(analysis, {}).items():
+            ranks = []
+            for ranked, ties, b in zip(
+                res.get("ranked_group_ids", []),
+                best["best_group_ids"],
+                best["best_sim"],
+            ):
+                if not np.isfinite(b) or not ties:
+                    ranks.append(np.nan)
+                    continue
+                hit = np.flatnonzero(np.isin(ranked, ties))
+                ranks.append(float(hit[0] + 1) if hit.size else np.inf)
+            res["best_analog_rank"] = np.asarray(ranks, dtype=float)
+
+
+def plot_precision_vs_candidates(results, output):
+    """Precision@k = fraction of queries whose best MCES analog (in the analysis-eligible library) is ranked
+    within the method's top-k candidates. Denominator: queries with a defined best analog."""
+    METHODS = [m for m in globals()["METHODS"] if m[0] in results["scoring_methods"]]
+    n_max = max(1, int(PRECISION_MAX_CANDIDATES))
+    ks = np.arange(1, n_max + 1)
+    fig, axes = plt.subplots(
+        1, len(PANELS), figsize=(4.8 * len(PANELS), 4.6), sharey=True, squeeze=False
+    )
+    rows = []
+    for col, (condition, title, subtitle) in enumerate(PANELS):
+        ax = axes[0, col]
+        for method, label, color in METHODS:
+            res = results["results_by_analysis"].get(condition, {}).get(method, {})
+            ranks = np.asarray(res.get("best_analog_rank", []), dtype=float)
+            defined = ~np.isnan(ranks)
+            if not defined.any():
+                continue
+            r = ranks[defined]
+            precision = np.array([(r <= k).mean() for k in ks])
+            ax.plot(ks, precision, color=color, lw=2, label=label)
+            rows += [
+                dict(
+                    condition=condition,
+                    method=method,
+                    k=int(k),
+                    precision=float(p),
+                    n_queries=int(defined.sum()),
+                )
+                for k, p in zip(ks, precision)
+            ]
+        ax.set_title(f"({chr(97 + col)}) {title}\n{subtitle}", fontsize=11)
+        ax.set_xlim(1, n_max)
+        ax.set_ylim(0, 1)
+        ax.set_xlabel("Number of candidates (k)")
+        ax.grid(alpha=0.25)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.legend(frameon=False, fontsize=8, loc="lower right")
+    axes[0, 0].set_ylabel("Precision (best MCES analog within top-k)")
+    prefilter = (
+        f"; candidates with Tanimoto < {results.get('tanimoto_threshold')} skipped"
+        if results.get("tanimoto_prefilter")
+        else ""
+    )
+    fig.suptitle(
+        f"Analog search: retrieval of the best MCES analog in the reference library{prefilter}",
+        fontsize=13,
+    )
+    fig.tight_layout()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    for ext in (".png", ".pdf"):
+        fig.savefig(output.with_suffix(ext), dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    if rows:
+        with output.with_suffix(".csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    print(
+        f"Saved precision vs candidates figure: {output.with_suffix('.png')}",
+        flush=True,
+    )
+
+
+output = Path(FIGURE_DIR) / Path(OUTPUT_PICKLE_FILE).stem
 output = output.with_name(
     output.name + "_figure4" + ("_paired" if args.paired_only else "") + ".png"
 )
@@ -2400,6 +3342,22 @@ plot_figure4(combined_results, output, paired_only=args.paired_only, show=args.s
 combined_results["norm_mces_violin_boxplot_file"] = str(output)
 combined_results["figure4_summary_file"] = str(output.with_suffix(".csv"))
 save_results()
+if args.precision_candidates:
+    combined_results["best_analog"] = find_best_analogs(
+        ADDUCT_ANALYSES,
+        max_pool=args.best_analog_max_pool,
+        n_workers=args.best_analog_workers,
+    )
+    add_best_analog_ranks(combined_results)
+    save_results()
+    precision_output = output.with_name(
+        output.name.replace("_figure4", "_precision_vs_candidates")
+    )
+    plot_precision_vs_candidates(combined_results, precision_output)
+    combined_results["precision_vs_candidates_file"] = str(
+        precision_output.with_suffix(".png")
+    )
+    save_results()
 
 
 if args.library_densification:

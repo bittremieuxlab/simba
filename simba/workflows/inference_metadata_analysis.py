@@ -1,5 +1,7 @@
 """SIMBA metadata conditioning evaluation and composite publication figure."""
 
+import copy
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +13,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import torch
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from omegaconf import DictConfig, OmegaConf
 from scipy.stats import spearmanr
@@ -21,12 +25,12 @@ import simba.core.data.spectrum
 from simba.core.data.datasets.multitask_dataset_builder import MultitaskDataBuilder
 from simba.core.training.train_utils import TrainUtils
 from simba.workflows.inference import (
-    _get_ground_truth,
-    _which_index,
     load_inference_data,
     load_model_for_inference,
 )
-from simba.workflows.inference import run_inference as core_run_inference
+from simba.workflows.inference import (
+    run_inference as core_run_inference,
+)
 
 
 for alias in ("simba.molecule_pairs_opt", "simba.molecular_pairs"):
@@ -95,14 +99,71 @@ def select_pairs(cfg, ed, mc):
     return ed, mc
 
 
+# Dataset arrays each feature flag controls. The builder leaves them all-zero when the flag
+# is off (precursor charge is gated by the polarity flag), so zeroing them on a dataset built
+# with every flag on reproduces the per-flag build exactly, without re-preprocessing spectra.
+FLAG_ARRAYS = {
+    "use_adduct": ("adduct_mass",),
+    "use_ion_mode": ("ionmode", "precursor_charge"),
+    "use_ce": ("ce",),
+    "use_ion_activation": ("ion_activation",),
+    "use_ion_method": ("ion_method",),
+}
+_DATASETS = {}  # id(pairs) -> (pairs, dataset built with all flags on, zero arrays)
+
+
+def full_dataset(cfg, pairs):
+    key = id(pairs)
+    if key not in _DATASETS:
+        ds = MultitaskDataBuilder.from_molecule_pairs_to_dataset(
+            pairs,
+            training=False,
+            max_num_peaks=int(cfg.model.transformer.context_length),
+            **dict.fromkeys(ALL_FLAGS, 1),
+        )
+        zeros = {
+            a: np.zeros_like(getattr(ds, a))
+            for attrs in FLAG_ARRAYS.values()
+            for a in attrs
+        }
+        _DATASETS[key] = (
+            pairs,
+            ds,
+            zeros,
+        )  # holding pairs keeps id(pairs) from being reused
+    return _DATASETS[key][1:]
+
+
 def make_loader(cfg, pairs):
-    ds = MultitaskDataBuilder.from_molecule_pairs_to_dataset(
-        pairs,
-        training=False,
-        max_num_peaks=int(cfg.model.transformer.context_length),
-        **{f: cfg.model.features[f] for f in ALL_FLAGS},
+    base, zeros = full_dataset(cfg, pairs)
+    ds = copy.copy(base)
+    for flag, attrs in FLAG_ARRAYS.items():
+        value = cfg.model.features[flag]
+        setattr(ds, flag, value)
+        if not value:
+            for a in attrs:
+                setattr(ds, a, zeros[a])
+    workers = int(
+        OmegaConf.select(
+            cfg, "analysis.num_workers", default=min(8, os.cpu_count() or 1)
+        )
     )
-    return DataLoader(ds, batch_size=cfg.inference.batch_size, shuffle=False)
+    return DataLoader(
+        ds,
+        batch_size=cfg.inference.batch_size,
+        shuffle=False,
+        num_workers=workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+
+def ground_truth(dl):
+    # Same values the batches carry (float32 per sample), read without iterating the loader.
+    data = dl.dataset.data
+    return tuple(
+        np.asarray(data[k]).astype(np.float32).astype(float).reshape(-1)
+        for k in ("ed", "mces")
+    )
 
 
 def safe_value(v):
@@ -146,17 +207,16 @@ def metadata_for_pairs(pairs):
 def infer_variant(cfg, model, pairs, label):
     dl_ed, dl_mc = [make_loader(cfg, pairs[t]) for t in ("ed", "mces")]
     pe, pm = core_run_inference(cfg, model, dl_ed, dl_mc)
-    ed = np.asarray(
-        [_which_index(row) for batch in pe for row in batch[0]], dtype=float
+    ed = (
+        np.concatenate([np.asarray(b[0].detach().cpu()) for b in pe])
+        .argmax(axis=1)
+        .astype(float)
     )
-    mc = np.asarray(
-        [v for batch in pm for v in np.asarray(batch[1].detach().cpu()).reshape(-1)],
-        dtype=float,
-    )
-    ye, _ = _get_ground_truth(dl_ed)
-    _, ym = _get_ground_truth(dl_mc)
-    ye = np.asarray(ye, dtype=float).reshape(-1)
-    ym = np.asarray(ym, dtype=float).reshape(-1)
+    mc = np.concatenate(
+        [np.asarray(b[1].detach().cpu()).reshape(-1) for b in pm]
+    ).astype(float)
+    ye, _ = ground_truth(dl_ed)
+    _, ym = ground_truth(dl_mc)
     if not cfg.data.use_tanimoto:
         scale = float(cfg.data.mces20_max_value)
         ym, mc = scale * (1 - ym), scale * (1 - mc)
@@ -490,12 +550,182 @@ def robustness_metadata(pairs, cfg):
     return df
 
 
+def _spectrum_condition(spec):
+    return safe_value(spec.params.get("adduct")), read_ce(spec.params)
+
+
+def _diverse_subset(indexes, spectra, cap, ce_match, rng, replicates=2):
+    """Keep up to `cap` spectra. First take `replicates` spectra from each (adduct, CE bin)
+    condition that has them, so matched (same-condition) pairs exist, then add one spectrum
+    per remaining condition for diversity, then fill round-robin."""
+    indexes = [int(i) for i in indexes]
+    if len(indexes) <= cap:
+        return sorted(indexes)
+    groups = {}
+    for i in rng.permutation(indexes):
+        adduct, ce = _spectrum_condition(spectra[int(i)])
+        groups.setdefault(
+            (adduct, np.floor(ce / ce_match) if np.isfinite(ce) else -1), []
+        ).append(int(i))
+    queues = list(groups.values())
+    chosen = []
+
+    def take(q, k):
+        while q and k > 0 and len(chosen) < cap:
+            chosen.append(q.pop(0))
+            k -= 1
+
+    for q in queues:
+        if len(q) >= replicates and len(chosen) + replicates <= cap:
+            take(q, replicates)
+    while len(chosen) < cap:
+        for q in queues:
+            take(q, 1)
+    return sorted(chosen)
+
+
+def build_matched_pairs(pairs, cfg, task, seed=0):
+    """Expand sampled test pairs into every spectrum combination of each molecular relationship.
+    The test set holds one spectrum pair per molecule pair, so a relationship is never observed
+    under both matched and mismatched acquisition conditions. Here each compound keeps up to
+    `matched_max_spectra_per_compound` spectra (diverse in adduct and CE) and every spectrum
+    combination becomes its own pair. True ED/MCES depend only on the molecules, so they are
+    copied from the source row; identity pairs reuse the values of an existing identity row.
+    Only relationships whose spectra can contrast adducts or CE are kept.
+    """
+
+    def sel(k, d):
+        return OmegaConf.select(cfg, f"analysis.{k}", default=d)
+
+    max_spectra = int(sel("matched_max_spectra_per_compound", 6))
+    max_spectra_same = int(sel("matched_max_spectra_same_compound", 16))
+    max_rel = int(sel("matched_max_relationships", 3000))
+    max_cmp = int(sel("matched_max_compounds", 3000))
+    divergent = float(sel("ce_divergent", 20))
+    ce_match = float(sel("ce_match", 5))
+    rng = np.random.default_rng(seed)
+    originals = pairs.original_spectra
+    rows = pairs.pair_distances
+    extra = pairs.extra_distances
+    cache = {}
+
+    def compound(u, cap=max_spectra, replicates=1):
+        # Structural relationships: one spectrum per condition first (adduct/CE diversity).
+        # Same-compound sets: replicate pairs first, so matched (same-condition) pairs exist.
+        if (u, cap) not in cache:
+            idx = _diverse_subset(
+                pairs.df_smiles.loc[u, "indexes"],
+                originals,
+                cap,
+                ce_match,
+                rng,
+                replicates=replicates,
+            )
+            conds = [_spectrum_condition(originals[i]) for i in idx]
+            ces = [c for _, c in conds if np.isfinite(c)]
+            cache[(u, cap)] = (
+                idx,
+                {a for a, _ in conds if a not in MISSING},
+                min(ces) if ces else np.nan,
+                max(ces) if ces else np.nan,
+            )
+        return cache[(u, cap)]
+
+    jobs = []  # (source row giving the true distances, [(original_a, original_b), ...])
+    # Structural relationships: all spectrum combinations of both compounds.
+    n_rel = 0
+    for r in rng.permutation(np.flatnonzero(rows[:, 0] != rows[:, 1])):
+        if n_rel >= max_rel:
+            break
+        si, ai, lo_i, hi_i = compound(int(rows[r, 0]))
+        sj, aj, lo_j, hi_j = compound(int(rows[r, 1]))
+        adduct_contrast = bool(ai & aj) and len(ai | aj) > 1
+        ce_contrast = np.fmax(hi_i - lo_j, hi_j - lo_i) >= divergent
+        if not (adduct_contrast or ce_contrast):
+            continue
+        jobs.append((r, [(a, b) for a in si for b in sj]))
+        n_rel += 1
+
+    # Same-compound relationships: all spectrum pairs within one compound (true distance 0).
+    # Template row for true distance 0: some identity rows carry NaN (e.g. ED), so require finite values.
+    def finite(r):
+        vals = np.asarray(rows[r, 2:], dtype=float)
+        if extra is not None:
+            vals = np.append(vals, np.asarray(extra[r], dtype=float).ravel())
+        return bool(np.isfinite(vals).all())
+
+    identity_rows = [
+        int(r) for r in np.flatnonzero(rows[:, 0] == rows[:, 1]) if finite(r)
+    ]
+    n_cmp = 0
+    if identity_rows:
+        template = identity_rows[0]
+        for u in rng.permutation(pairs.df_smiles.index.to_numpy()):
+            if n_cmp >= max_cmp:
+                break
+            if len(pairs.df_smiles.loc[u, "indexes"]) < 2:
+                continue
+            s, adducts, lo, hi = compound(u, max_spectra_same, replicates=2)
+            if len(s) < 2 or not (len(adducts) > 1 or hi - lo >= divergent):
+                continue
+            jobs.append(
+                (
+                    template,
+                    [(s[a], s[b]) for a in range(len(s)) for b in range(a + 1, len(s))],
+                )
+            )
+            n_cmp += 1
+    else:
+        print(
+            f"[Matched sets {task}] no identity rows with finite true distances; same-compound experiments will be empty",
+            flush=True,
+        )
+    if not jobs:
+        raise ValueError(
+            f"[Matched sets {task}] no relationships with contrasting acquisition conditions"
+        )
+    used = sorted({k for _, prs in jobs for pr in prs for k in pr})
+    remap = {o: n for n, o in enumerate(used)}
+    spectra = [originals[o] for o in used]
+    df = pd.DataFrame(
+        {
+            "smiles": [s.params.get("smiles") for s in spectra],
+            "indexes": [[n] for n in range(len(spectra))],
+        }
+    )
+    new_rows = [[remap[a], remap[b], *rows[r, 2:]] for r, prs in jobs for a, b in prs]
+    new_extra = (
+        None
+        if extra is None
+        else np.asarray([extra[r] for r, prs in jobs for _ in prs])
+    )
+    print(
+        f"[Matched sets {task}] {n_rel:,} structural relationships + {n_cmp:,} compounds "
+        f"-> {len(new_rows):,} spectrum pairs over {len(spectra):,} spectra",
+        flush=True,
+    )
+    return simba.core.data.molecule_pairs.MoleculePairsOpt(
+        original_spectra=spectra,
+        unique_spectra=spectra,
+        df_smiles=df,
+        pair_distances=np.asarray(new_rows, dtype=rows.dtype),
+        extra_distances=new_extra,
+    )
+
+
 def matched_observations(
-    meta, models, masks, similar=5.0, divergent=20.0, ce_match=5.0, output=None
+    meta,
+    models,
+    masks,
+    similar=5.0,
+    divergent=20.0,
+    ce_match=5.0,
+    output=None,
+    ce_block_width=10.0,
 ):
     records = []
     profile = []
-    if not (0 <= similar < divergent and ce_match > 0):
+    if not (0 <= similar < divergent and ce_match > 0 and ce_block_width > 0):
         raise ValueError("Require 0 <= ce_similar < ce_divergent and ce_match > 0")
 
     def report(task, stage, count, experiment="all", kind="spectral_pairs"):
@@ -564,8 +794,13 @@ def matched_observations(
                 df.same_compound if exp.startswith("same_") else ~df.same_compound
             ].copy()
             report(task, "molecular identity selection", len(sub), exp)
+            # Identical molecules: MCES distance 0; ED is a similarity class, so identity is the highest class.
             if exp.startswith("same_"):
-                sub = sub.loc[np.isclose(sub.truth, 0)]
+                sub = sub.loc[
+                    np.isclose(
+                        sub.truth, 0.0 if task == "mces" else np.nanmax(df.truth)
+                    )
+                ]
             report(task, "ground truth selection", len(sub), exp)
             if exp.endswith("_ce"):
                 if exp.startswith("same_"):
@@ -575,11 +810,11 @@ def matched_observations(
                 keys = controls + ["adduct_0", "adduct_1"]
             else:
                 sub = sub.loc[sub.gap <= ce_match].copy()
-                # Match CE levels across conditions, not just within a pair.
-                sub["ce_bin_0"] = np.floor(sub.ce_0 / max(ce_match, 1e-9))
-                sub["ce_bin_1"] = np.floor(sub.ce_1 / max(ce_match, 1e-9))
+                # Match CE levels across conditions: both pairs of a block share a mean-CE level
+                # (width ce_block_width), so a 19 vs 21 eV pair can match a 20 vs 20 eV pair.
+                sub["ce_level"] = np.floor((sub.ce_0 + sub.ce_1) / 2 / ce_block_width)
                 sub["condition"] = np.where(sub.same_adduct, "Matched", "Mismatched")
-                keys = controls + ["ce_bin_0", "ce_bin_1"]
+                keys = controls + ["ce_level"]
             report(task, "after condition filters", len(sub), exp)
             for condition in ("Matched", "Mismatched"):
                 report(task, condition, int((sub.condition == condition).sum()), exp)
@@ -791,7 +1026,7 @@ def plot_robustness(obs, output, simulated=False):
             style_axis(ax)
     fig.legend(
         handles=[Patch(facecolor=c, label=m) for m, c in ROB_COLORS.items()],
-        loc="outside upper center",
+        loc="outside lower center",
         ncol=2,
         frameon=False,
     )
@@ -839,7 +1074,6 @@ def plot_robustness(obs, output, simulated=False):
             else ["Same adduct", "Different adduct"],
         )
         ax.set_ylabel("Predicted MCES")
-        ax.legend(frameon=False, fontsize=8)
         style_axis(ax)
     pd.DataFrame(selected).to_csv(
         output / "robustness_selected_examples.csv", index=False
@@ -849,9 +1083,10 @@ def plot_robustness(obs, output, simulated=False):
             output / "robustness_example_selection_audit.csv", index=False
         )
     fig.legend(
-        handles=[Patch(facecolor=c, label=m) for m, c in ROB_COLORS.items()],
-        loc="outside upper center",
-        ncol=2,
+        handles=[Patch(facecolor=c, label=m) for m, c in ROB_COLORS.items()]
+        + [Line2D([], [], color="0.2", ls="--", label="True MCES")],
+        loc="outside lower center",
+        ncol=3,
         frameon=False,
     )
     fig.suptitle(
@@ -969,7 +1204,7 @@ def plot_cross_adduct_matrix(models, meta, masks, output, bins=40):
             Patch(facecolor=colors[BASE], alpha=0.6, label="Baseline SIMBA"),
             Patch(facecolor=colors[META], alpha=0.6, label="Metadata SIMBA"),
         ],
-        loc="outside upper center",
+        loc="outside lower center",
         ncol=2,
         frameon=False,
     )
@@ -1027,18 +1262,24 @@ def run_stratified_inference(cfg: DictConfig):
         )
         common.to_csv(output / "common_regime_preservation.csv", index=False)
         if OmegaConf.select(cfg, "analysis.run_robustness", default=True):
-            rmeta = {t: robustness_metadata(p, cfg) for t, p in raw_pairs.items()}
-            if cfg.inference.uniformize_testing:
+            expand = bool(
+                OmegaConf.select(cfg, "analysis.expand_matched_sets", default=True)
+            )
+            rpairs = (
+                {t: build_matched_pairs(p, cfg, t) for t, p in raw_pairs.items()}
+                if expand
+                else raw_pairs
+            )
+            rmeta = {t: robustness_metadata(p, cfg) for t, p in rpairs.items()}
+            if expand or cfg.inference.uniformize_testing:
                 set_flags(cfg, set())
                 rbmodel = load_model_for_inference(
                     cfg, str(checkpoint_file(cfg, baseline_dir))
                 )
-                rb = infer_variant(cfg, rbmodel, raw_pairs, "Robustness baseline")
+                rb = infer_variant(cfg, rbmodel, rpairs, "Robustness baseline")
                 del rbmodel
                 set_flags(cfg, ALL_FLAGS)
-                rf = infer_variant(
-                    cfg, metadata_model, raw_pairs, "Robustness metadata"
-                )
+                rf = infer_variant(cfg, metadata_model, rpairs, "Robustness metadata")
             else:
                 rb, rf = baseline, full
             rm = {BASE: rb, META: rf}
@@ -1051,58 +1292,67 @@ def run_stratified_inference(cfg: DictConfig):
                 float(OmegaConf.select(cfg, "analysis.ce_divergent", default=20)),
                 float(OmegaConf.select(cfg, "analysis.ce_match", default=5)),
                 output=output,
+                ce_block_width=float(
+                    OmegaConf.select(cfg, "analysis.ce_block_width", default=10)
+                ),
             )
             plot_robustness(obs, output)
-        variants = (
-            [("No metadata", set())]
-            + [(f"{label} only", {flag}) for flag, label in FEATURE_FLAGS]
-            + [("All metadata", ALL_FLAGS)]
-        )
-        # Reuse the full result; all sensitivity variants share finite support.
-        results = []
-        for label, active in variants:
-            set_flags(cfg, active)
-            res = (
-                full
-                if active == ALL_FLAGS
-                else infer_variant(cfg, metadata_model, pairs, label)
+        if OmegaConf.select(cfg, "analysis.run_sensitivity", default=True):
+            variants = (
+                [("No metadata", set())]
+                + [(f"{label} only", {flag}) for flag, label in FEATURE_FLAGS]
+                + [("All metadata", ALL_FLAGS)]
             )
-            results.append((label, active, res))
-        smasks = shared_masks([r for _, _, r in results], full)
-        sensitivity = pd.DataFrame(
-            [sensitivity_row(lab, r, smasks, a) for lab, a, r in results]
-        )
-        sensitivity.to_csv(output / "metadata_flag_sensitivity_mae.csv", index=False)
-        plot_composite(overall, strata, common, sensitivity, output)
-        # Preserve the existing leave-one-out analysis.
-        removals = [
-            ("All metadata", set()),
-            ("Without polarity + adduct", {"use_ion_mode", "use_adduct"}),
-            ("Without adduct", {"use_adduct"}),
-            ("Without CE", {"use_ce"}),
-            ("Without activation", {"use_ion_activation"}),
-            ("Without ionization", {"use_ion_method"}),
-        ]
-        loo = []
-        for label, removed in removals:
-            active = ALL_FLAGS - removed
-            set_flags(cfg, active)
-            res = (
-                full
-                if not removed
-                else infer_variant(cfg, metadata_model, pairs, label)
+            # Reuse the full result; all sensitivity variants share finite support.
+            results = []
+            for label, active in variants:
+                set_flags(cfg, active)
+                res = (
+                    full
+                    if active == ALL_FLAGS
+                    else infer_variant(cfg, metadata_model, pairs, label)
+                )
+                results.append((label, active, res))
+            smasks = shared_masks([r for _, _, r in results], full)
+            sensitivity = pd.DataFrame(
+                [sensitivity_row(lab, r, smasks, a) for lab, a, r in results]
             )
-            loo.append((label, active, res))
-        lmasks = shared_masks([r for _, _, r in loo], full)
-        leave = pd.DataFrame([sensitivity_row(lab, r, lmasks, a) for lab, a, r in loo])
-        for t in ("mces", "ed"):
-            leave[f"{t}_delta_mae"] = leave[f"{t}_mae"] - leave[f"{t}_mae"].iloc[0]
-        leave.to_csv(output / "metadata_leave_one_out_mae.csv", index=False)
-        fig, ax = plt.subplots(figsize=(11, 4), layout="constrained")
-        plot_sensitivity(
-            ax, leave, letter="", title="Leave-one-out metadata sensitivity"
-        )
-        save_figure(fig, output / "metadata_leave_one_out_mae")
+            sensitivity.to_csv(
+                output / "metadata_flag_sensitivity_mae.csv", index=False
+            )
+            plot_composite(overall, strata, common, sensitivity, output)
+        if OmegaConf.select(cfg, "analysis.run_leave_one_out", default=True):
+            # Preserve the existing leave-one-out analysis.
+            removals = [
+                ("All metadata", set()),
+                ("Without polarity + adduct", {"use_ion_mode", "use_adduct"}),
+                ("Without adduct", {"use_adduct"}),
+                ("Without CE", {"use_ce"}),
+                ("Without activation", {"use_ion_activation"}),
+                ("Without ionization", {"use_ion_method"}),
+            ]
+            loo = []
+            for label, removed in removals:
+                active = ALL_FLAGS - removed
+                set_flags(cfg, active)
+                res = (
+                    full
+                    if not removed
+                    else infer_variant(cfg, metadata_model, pairs, label)
+                )
+                loo.append((label, active, res))
+            lmasks = shared_masks([r for _, _, r in loo], full)
+            leave = pd.DataFrame(
+                [sensitivity_row(lab, r, lmasks, a) for lab, a, r in loo]
+            )
+            for t in ("mces", "ed"):
+                leave[f"{t}_delta_mae"] = leave[f"{t}_mae"] - leave[f"{t}_mae"].iloc[0]
+            leave.to_csv(output / "metadata_leave_one_out_mae.csv", index=False)
+            fig, ax = plt.subplots(figsize=(11, 4), layout="constrained")
+            plot_sensitivity(
+                ax, leave, letter="", title="Leave-one-out metadata sensitivity"
+            )
+            save_figure(fig, output / "metadata_leave_one_out_mae")
         print(f"Saved results to {output}", flush=True)
         m = summarize(full, masks)
         return {
@@ -1114,6 +1364,7 @@ def run_stratified_inference(cfg: DictConfig):
             "output_dir": str(output),
         }
     finally:
+        _DATASETS.clear()
         for f, v in original.items():
             cfg.model.features[f] = v
 

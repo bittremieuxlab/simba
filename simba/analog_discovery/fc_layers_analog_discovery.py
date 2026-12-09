@@ -51,22 +51,25 @@ class FcLayerAnalogDiscovery:
                 emb1.shape[0],
             )
         )
-        for index, emb_row in tqdm(enumerate(emb0)):
-            # repeat the vector for broadcasting
-            emb_tiled = np.zeros((emb1.shape[0], emb1.shape[1]))
-            for n in range(0, emb_tiled.shape[0]):
-                emb_tiled[n, :] = emb_row
+        # Inference only: no autograd graph (same numbers, less time and memory).
+        with torch.no_grad():
+            for index, emb_row in tqdm(enumerate(emb0)):
+                # repeat the vector for broadcasting (same float64 array as filling it row by row)
+                emb_tiled = np.empty((emb1.shape[0], emb1.shape[1]))
+                emb_tiled[:] = emb_row
 
-            # compute the similarities
-            sim1, sim2 = FcLayerAnalogDiscovery.compute_emb_from_existing_embeddings(
-                model,
-                emb_tiled,
-                emb1,
-                fingerprints_0=fingerprints_0,
-                fingerprint_index=fingerprint_index,
-            )
-            similarities1[index] = sim1.detach().cpu().numpy()
-            similarities2[index] = sim2.detach().cpu().numpy().reshape(-1)
+                # compute the similarities
+                sim1, sim2 = (
+                    FcLayerAnalogDiscovery.compute_emb_from_existing_embeddings(
+                        model,
+                        emb_tiled,
+                        emb1,
+                        fingerprints_0=fingerprints_0,
+                        fingerprint_index=fingerprint_index,
+                    )
+                )
+                similarities1[index] = sim1.detach().cpu().numpy()
+                similarities2[index] = sim2.detach().cpu().numpy().reshape(-1)
         return similarities1, similarities2
 
     @staticmethod

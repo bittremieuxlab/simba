@@ -57,6 +57,9 @@ except ImportError:
 
 
 # %% Cell 10
+import os
+
+
 written_spectra_file = "/home/spiedrahita/simba/all_spectrums_reference.pkl"
 OPEN_REFERENCE_SPECTRA = False
 WRITE_REFERENCE_SPECTRA = False
@@ -207,6 +210,9 @@ cfg.model.features.use_only_protonized_adducts
 
 
 # %% Cell 25
+import pickle
+
+
 if OPEN_REFERENCE_SPECTRA:
     with open(written_spectra_file, "rb") as f:
         data = pickle.load(f)
@@ -243,11 +249,17 @@ print(f"Number of spectra loaded from query: {len(all_spectrums_query)}")
 
 
 # %% Cell 30
+from simba.core.data.preprocessor import Preprocessor
+
+
 pp = Preprocessor()
 
 
 # %% Cell 31
 ## filtering REFERENCE
+import copy
+
+
 all_spectrums_reference_processed = [copy.deepcopy(s) for s in all_spectrums_reference]
 all_spectrums_reference_processed = [
     pp.preprocess_spectrum(
@@ -1358,10 +1370,47 @@ import sys
 
 
 sys.path.insert(0, "/home/spiedrahita/simba")
+from rdkit import Chem
+from rdkit.Chem import rdRascalMCES
+
+
+class MCES:
+    @staticmethod
+    def calculate_mces_sim(smiles1, smiles2, similarity_threshold=0.0):
+        ad1 = Chem.MolFromSmiles(smiles1)
+        ad2 = Chem.MolFromSmiles(smiles2)
+
+        if ad1 is None or ad2 is None:
+            return None
+
+        opts = rdRascalMCES.RascalOptions()
+        opts.similarityThreshold = similarity_threshold
+        opts.returnEmptyMCES = True
+        opts.timeout = 10
+        results = rdRascalMCES.FindMCES(ad1, ad2, opts)
+
+        if not results:
+            return None
+
+        result = results[0]
+
+        # Rejected by Tier 1
+        if result.tier1Sim < similarity_threshold:
+            return result.tier1Sim  # or similarity_threshold
+
+        # Rejected by Tier 2
+        if result.tier2Sim < similarity_threshold:
+            return result.tier2Sim  # or similarity_threshold
+
+        # MCES was calculated
+        if result.timedOut:
+            return None  # Not guaranteed to be exact
+
+        return result.similarity
+
+
 import numpy as np
 from rdkit import Chem
-
-from legacy.old_scripts.simba.analog_discovery.mces import MCES
 
 
 def safe_mces_sim(smiles1, smiles2, default=np.nan):
