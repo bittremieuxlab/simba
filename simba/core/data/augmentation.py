@@ -27,7 +27,7 @@ class Augmentation:
 
 
    @staticmethod
-   def augment(data_sample, training=False, max_num_peaks=None):
+   def augment(data_sample, training=False, max_num_peaks=None, mask_metadata=True):
        new_sample = copy.deepcopy(data_sample)
        # new_sample = Augmentation.inversion(new_sample)
        # new_sample = Augmentation.add_noise_to_precursor_mass(new_sample)
@@ -51,7 +51,8 @@ class Augmentation:
        # new_sample = Augmentation.normalize_intensities(new_sample)
 
 
-       new_sample = Augmentation.masking_metadata(new_sample)
+       if mask_metadata:
+           new_sample = Augmentation.masking_metadata(new_sample)
        return new_sample
 
 

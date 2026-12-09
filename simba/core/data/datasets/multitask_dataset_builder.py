@@ -43,6 +43,7 @@ class MultitaskDataBuilder:
        use_ion_activation: bool = False,
        use_ion_method: bool = False,
        use_ion_mode: bool = False,
+       mask_metadata: bool = True,
    ) -> CustomDatasetMultitasking:
        """
        Load data from molecule pairs into a Pytorch dataset for multitask learning.
@@ -248,6 +249,7 @@ class MultitaskDataBuilder:
            ion_activation=ia,
            use_ion_method=use_ion_method,
            ion_method=im,
+           mask_metadata=mask_metadata,
        )
 
 

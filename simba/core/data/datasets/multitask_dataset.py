@@ -36,8 +36,10 @@ class CustomDatasetMultitasking(Dataset):
         use_ion_method=False,
         ion_method=None,
         use_ion_mode=False,
+        mask_metadata=True,
     ):
         self.data = your_dict
+        self.mask_metadata = mask_metadata
         self.keys = list(your_dict.keys())
         self.training = training
         self.prob_aug = prob_aug
@@ -372,7 +374,9 @@ class CustomDatasetMultitasking(Dataset):
         if self.training and (random.random() < self.prob_aug):
             # augmentation
             spectrum_sample = Augmentation.augment(
-                spectrum_sample, max_num_peaks=self.max_num_peaks
+                spectrum_sample,
+                max_num_peaks=self.max_num_peaks,
+                mask_metadata=self.mask_metadata,
             )
 
         # normalize

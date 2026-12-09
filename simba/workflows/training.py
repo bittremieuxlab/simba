@@ -12,7 +12,7 @@ import lightning.pytorch as pl
 import numpy as np
 import torch
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
 import simba.core.data.molecule_pairs
@@ -295,6 +295,9 @@ def prepare_data(
         molecule_pairs_train,
         max_num_peaks=int(cfg.model.transformer.context_length),
         training=True,
+        mask_metadata=bool(
+            OmegaConf.select(cfg, "augmentation.mask_metadata", default=True)
+        ),
         use_adduct=cfg.model.features.use_adduct,
         use_ce=cfg.model.features.use_ce,
         use_ion_activation=cfg.model.features.use_ion_activation,

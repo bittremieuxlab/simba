@@ -445,12 +445,13 @@ class LoadData:
         if precursor_mz is None:
             return None
 
+        ionmode = params["ionmode"].lower() if "ionmode" in params else "none"
+
         if "charge" in params:
             charge = int(params["charge"][0])
         else:
-            charge = 1  # Default charge for positive ions
-
-        ionmode = params["ionmode"].lower() if "ionmode" in params else "none"
+            # No CHARGE field: infer the sign from the ion mode (singly charged).
+            charge = -1 if ionmode == "negative" else 1
 
         # Extract adduct as string (no mass conversion)
         if "adduct" in params:

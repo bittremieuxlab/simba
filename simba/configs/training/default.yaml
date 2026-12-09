@@ -44,6 +44,7 @@ augmentation:
   enabled: false
   intensity_scale: [0.8, 1.2]
   peak_removal_prob: 0.1
+  mask_metadata: true  # randomly mask metadata (adduct, CE, ion mode/charge, activation, method) during training augmentation
 
 # Hardware - default for production use
 hardware:
