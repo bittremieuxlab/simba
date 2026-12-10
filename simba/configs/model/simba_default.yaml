@@ -35,8 +35,24 @@ features:
   use_only_protonized_adducts: false
   use_ion_mode: false
 
+  # Adduct encoding (all false = original exact-match one-hot over ADDUCT_TO_MASS)
+  # Map alternative spellings onto vocabulary keys, e.g. [M+2H]+ -> [M+2H]2+, M+ -> [M]+
+  normalize_adduct_names: false
+  # Extra embedding for adducts present but outside the vocabulary, so all-zero
+  # only means "missing". Changes the embedding size: must match the checkpoint.
+  adduct_unknown_token: false
+  # Training only: drop unknown-adduct spectra from each compound's spectrum pool
+  drop_unknown_adducts: false
+  # Adduct mass features: neutral mass M = (|z|*m/z - delta)/n, mass shift delta,
+  # number of molecules n and a known flag (all zero = missing/unparsable).
+  # Masked during training whenever the adduct or the polarity is masked.
+  use_adduct_mass: false
+
   # Metadata features
   use_ce: false
+  # Add a CE-known column so a missing CE differs from CE = 0. Changes the
+  # metadata input size: must match the checkpoint.
+  ce_present_flag: false
   use_ion_activation: false
   use_ion_method: false
 

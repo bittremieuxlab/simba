@@ -45,6 +45,7 @@ from legacy.old_scripts.simba.analog_discovery.mces import MCES
 from simba.core.chemistry.similarity_metrics import (
     MolecularSimilarityMetrics as GroundTruth,
 )
+from simba.core.data.encoding import parse_ce, raw_ce_from_params
 from simba.core.data.preprocessor import Preprocessor
 from simba.utils.config_utils import get_config_path
 from simba.workflows.utils import load_spectra
@@ -221,14 +222,10 @@ def _set_param_and_attr(spectrum, key, value):
 
 
 def _safe_collision_energy(s):
-    ce = s.params.get("collision_energy", s.params.get("ce", "30"))
-    ce = str(ce)
-    if "[" in ce:
-        ce = ce.strip("[]")
-    try:
-        return str(int(float(ce)))
-    except Exception:
-        return "30"
+    # Same parsing and missing-value rule as training (see encoding.parse_ce):
+    # ranges/lists are averaged, and a missing CE stays missing (encoded as 0).
+    ce = parse_ce(raw_ce_from_params(s.params))
+    return str(ce) if ce == ce else "None"
 
 
 if USE_METADATA:

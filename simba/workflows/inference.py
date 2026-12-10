@@ -17,6 +17,7 @@ import simba.core.data.molecule_pairs
 import simba.core.data.spectrum
 from simba.core.chemistry.mces_loader.load_mces import LoadMCES
 from simba.core.data.datasets.multitask_dataset_builder import MultitaskDataBuilder
+from simba.core.data.encoding import adduct_options_from_cfg, ce_options_from_cfg
 from simba.core.data.molecule_pairs import MoleculePairsOpt
 from simba.core.models.similarity_models import SimilarityModelMultitask
 from simba.core.training.train_utils import TrainUtils
@@ -193,6 +194,10 @@ def prepare_inference_dataloaders(
         use_ion_activation=cfg.model.features.use_ion_activation,
         use_ion_method=cfg.model.features.use_ion_method,
         use_ion_mode=cfg.model.features.use_ion_mode,
+        normalize_adduct_names=adduct_options_from_cfg(cfg)["normalize_adduct_names"],
+        adduct_unknown_token=adduct_options_from_cfg(cfg)["adduct_unknown_token"],
+        use_adduct_mass=adduct_options_from_cfg(cfg)["use_adduct_mass"],
+        **ce_options_from_cfg(cfg),
     )
     dataloader_ed = DataLoader(
         dataset_ed, batch_size=cfg.inference.batch_size, shuffle=False
@@ -206,6 +211,10 @@ def prepare_inference_dataloaders(
         use_ion_activation=cfg.model.features.use_ion_activation,
         use_ion_method=cfg.model.features.use_ion_method,
         use_ion_mode=cfg.model.features.use_ion_mode,
+        normalize_adduct_names=adduct_options_from_cfg(cfg)["normalize_adduct_names"],
+        adduct_unknown_token=adduct_options_from_cfg(cfg)["adduct_unknown_token"],
+        use_adduct_mass=adduct_options_from_cfg(cfg)["use_adduct_mass"],
+        **ce_options_from_cfg(cfg),
     )
     dataloader_mces = DataLoader(
         dataset_mces, batch_size=cfg.inference.batch_size, shuffle=False
@@ -240,6 +249,8 @@ def load_model_for_inference(cfg: DictConfig, checkpoint_path: str):
         "use_ion_activation": cfg.model.features.use_ion_activation,
         "use_ion_method": cfg.model.features.use_ion_method,
         "use_ion_mode": cfg.model.features.use_ion_mode,
+        "adduct_unknown_token": adduct_options_from_cfg(cfg)["adduct_unknown_token"],
+        "use_adduct_mass": adduct_options_from_cfg(cfg)["use_adduct_mass"],
     }
 
     model = SimilarityModelMultitask.load_from_checkpoint(

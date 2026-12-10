@@ -83,7 +83,7 @@ if PLOT_SCORING_METHOD not in SCORING_METHODS:
 
 
 ## MAIN PARAMETERS
-SUFIX = "unique_compounds_mh"
+SUFIX = "_20261120"
 REMOVE_REDUNDANT_SPECTRA = False
 GOOD_QUALITY_FILTERING = False
 USE_NEW_RANKING = False
@@ -178,7 +178,8 @@ if USE_SIMBA_ORIGINAL:
     model_location = "/data/tutorial_files/best_model_20250422_only_massspecgym.ckpt"
 else:
     model_location = (
-        "/data/simba_files_/training_files_new_encoding/ms2_merged_ref_auto_20260629/best_model.ckpt"
+        "/data/simba_files_/training_files_new_encoding/ms2_merged_ref_auto_stratified/best_model.ckpt"
+        # "/data/simba_files_/training_files_new_encoding/ms2_merged_ref_auto_20260629/best_model.ckpt"
         # "/data/simba_files_/training_files_new_encoding/msn_reference_fixed_split_20260629/best_model.ckpt"
     )
 

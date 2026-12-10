@@ -4,7 +4,7 @@ from depthcharge.transformers import (
     SpectrumTransformerEncoder,
 )  # PeptideTransformerEncoder,
 
-from simba.core.chemistry.chem_utils import ADDUCT_TO_MASS
+from simba.core.data.encoding import adduct_vocab_size
 
 
 class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
@@ -16,6 +16,8 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         use_ion_activation: bool = False,
         use_ion_method: bool = False,
         use_ion_mode: bool = False,
+        adduct_unknown_token: bool = False,
+        use_adduct_mass: bool = False,
         **kwargs,
     ):
         """
@@ -32,9 +34,20 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
             Whether to include ion activation information in the encoding (default: False).
         use_ion_method: bool
             Whether to include ionization method in the encoding (default: False).
+        adduct_unknown_token: bool
+            Reserve one extra adduct embedding for adducts outside ADDUCT_TO_MASS
+            (default: False, which keeps old checkpoints loadable).
+        use_adduct_mass: bool
+            Whether to include adduct mass features: neutral mass, adduct mass
+            shift, number of molecules and a known flag (default: False).
         """
         self.use_metadata = (
-            use_adduct or use_ce or use_ion_activation or use_ion_method or use_ion_mode
+            use_adduct
+            or use_ce
+            or use_ion_activation
+            or use_ion_method
+            or use_ion_mode
+            or use_adduct_mass
         )
         if self.use_metadata:
             self.use_encoders = True
@@ -46,11 +59,13 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
         self.use_ion_activation = use_ion_activation
         self.use_ion_method = use_ion_method
         self.use_ion_mode = use_ion_mode
+        self.adduct_unknown_token = adduct_unknown_token
+        self.use_adduct_mass = use_adduct_mass
 
         # Only used when self.use_encoders = True
         if self.use_encoders:
             metadata_hidden_dim = 32
-            adduct_num_embeddings = len(ADDUCT_TO_MASS)
+            adduct_num_embeddings = adduct_vocab_size(adduct_unknown_token)
             # adduct_num_embeddings = 32
             adduct_embedding_dim = 8
             self.adduct_embedding = nn.Embedding(
@@ -126,7 +141,7 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
                 current_idx = stop_idx
 
             if self.use_ce:
-                ce = kwargs["ce"].float().to(device).view(batch_size)
+                ce = kwargs["ce"].float().to(device).view(batch_size, -1)[:, 0]
                 placeholder[:, current_idx] = ce
             current_idx += 1
 
@@ -204,10 +219,18 @@ class SpectrumTransformerEncoderCustom(SpectrumTransformerEncoder):
                 valid.unsqueeze(-1), adduct_emb, torch.zeros_like(adduct_emb)
             )
             features.append(adduct_emb)
+        if self.use_adduct_mass:
+            info = kwargs["adduct_mass_info"].float().to(device).view(batch_size, -1)
+            info = torch.nan_to_num(info, nan=0.0, posinf=0.0, neginf=0.0)
+            # [neutral mass, mass shift, n molecules, known] -> comparable scales
+            scale = info.new_tensor([1 / 1000, 1 / 100, 1.0, 1.0])
+            features.append(info * scale)
+
         if self.use_ce:
-            ce = kwargs["ce"].float().to(device).view(batch_size, 1)
+            # [ce] or [ce, present] (model.features.ce_present_flag); scale CE only.
+            ce = kwargs["ce"].float().to(device).view(batch_size, -1)
             ce = torch.nan_to_num(ce, nan=0.0, posinf=0.0, neginf=0.0)
-            ce = ce / 100
+            ce = torch.cat([ce[:, :1] / 100, ce[:, 1:]], dim=1)
             features.append(ce)
 
         if self.use_ion_activation:

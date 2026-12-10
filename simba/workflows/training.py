@@ -19,6 +19,7 @@ import simba.core.data.molecule_pairs
 import simba.core.data.spectrum
 from simba.core.chemistry.mces_loader.load_mces import LoadMCES
 from simba.core.data.datasets.multitask_dataset_builder import MultitaskDataBuilder
+from simba.core.data.encoding import adduct_options_from_cfg, ce_options_from_cfg
 from simba.core.data.molecule_pairs import MoleculePairsOpt
 from simba.core.data.weighted_sampling import (
     CustomWeightedRandomSampler,
@@ -303,6 +304,8 @@ def prepare_data(
         use_ion_activation=cfg.model.features.use_ion_activation,
         use_ion_method=cfg.model.features.use_ion_method,
         use_ion_mode=cfg.model.features.use_ion_mode,
+        **adduct_options_from_cfg(cfg),
+        **ce_options_from_cfg(cfg),
     )
 
     dataset_val = MultitaskDataBuilder.from_molecule_pairs_to_dataset(
@@ -313,6 +316,10 @@ def prepare_data(
         use_ion_activation=cfg.model.features.use_ion_activation,
         use_ion_method=cfg.model.features.use_ion_method,
         use_ion_mode=cfg.model.features.use_ion_mode,
+        normalize_adduct_names=adduct_options_from_cfg(cfg)["normalize_adduct_names"],
+        adduct_unknown_token=adduct_options_from_cfg(cfg)["adduct_unknown_token"],
+        use_adduct_mass=adduct_options_from_cfg(cfg)["use_adduct_mass"],
+        **ce_options_from_cfg(cfg),
     )
 
     # Create samplers
@@ -467,6 +474,8 @@ def setup_model(cfg: DictConfig, weights_mces: np.ndarray) -> SimilarityModelMul
         "use_ion_activation": cfg.model.features.use_ion_activation,
         "use_ion_method": cfg.model.features.use_ion_method,
         "use_ion_mode": cfg.model.features.use_ion_mode,
+        "adduct_unknown_token": adduct_options_from_cfg(cfg)["adduct_unknown_token"],
+        "use_adduct_mass": adduct_options_from_cfg(cfg)["use_adduct_mass"],
         "use_contrastive_loss": cfg.model.tasks.contrastive.enabled,
         "contrastive_loss_weight": cfg.model.tasks.contrastive.weight,
         "contrastive_temperature": cfg.model.tasks.contrastive.temperature,

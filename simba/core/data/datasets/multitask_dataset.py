@@ -4,7 +4,6 @@ import numpy as np
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from simba.core.chemistry.chem_utils import ADDUCT_TO_MASS
 from simba.core.data.encoding import (
     ION_ACTIVATION,
     IONIZATION_METHODS,
@@ -37,6 +36,8 @@ class CustomDatasetMultitasking(Dataset):
         ion_method=None,
         use_ion_mode=False,
         mask_metadata=True,
+        use_adduct_mass=False,
+        adduct_mass_info=None,
     ):
         self.data = your_dict
         self.mask_metadata = mask_metadata
@@ -67,6 +68,14 @@ class CustomDatasetMultitasking(Dataset):
         self.ion_activation = ion_activation
 
         self.ion_method = ion_method
+
+        # Adduct mass features (neutral mass, mass shift, n molecules, known flag)
+        self.use_adduct_mass = use_adduct_mass
+        self.adduct_mass_info = (
+            adduct_mass_info
+            if adduct_mass_info is not None
+            else np.zeros((len(mz) if mz is not None else 0, 4), dtype=np.float32)
+        )
 
     def __len__(self):
         return len(self.data[self.keys[0]])
@@ -112,15 +121,15 @@ class CustomDatasetMultitasking(Dataset):
             dictionary["ionmode_0"] = np.zeros((len_data, 1), dtype=np.float32)
             dictionary["ionmode_1"] = np.zeros((len_data, 1), dtype=np.float32)
             dictionary["adduct_0"] = np.zeros(
-                (len_data, len(ADDUCT_TO_MASS.keys())), dtype=np.float32
+                (len_data, self.adduct_mass.shape[1]), dtype=np.float32
             )
             dictionary["adduct_1"] = np.zeros(
-                (len_data, len(ADDUCT_TO_MASS.keys())), dtype=np.float32
+                (len_data, self.adduct_mass.shape[1]), dtype=np.float32
             )
 
         if self.use_ce:
-            dictionary["ce_0"] = np.zeros((len_data, 1), dtype=np.float32)
-            dictionary["ce_1"] = np.zeros((len_data, 1), dtype=np.float32)
+            dictionary["ce_0"] = np.zeros((len_data, self.ce.shape[1]), dtype=np.float32)
+            dictionary["ce_1"] = np.zeros((len_data, self.ce.shape[1]), dtype=np.float32)
 
         if self.use_ion_activation:
             dictionary["ion_activation_0"] = np.zeros(
@@ -136,6 +145,14 @@ class CustomDatasetMultitasking(Dataset):
             )
             dictionary["ion_method_1"] = np.zeros(
                 (len_data, len(IONIZATION_METHODS)), dtype=np.float32
+            )
+
+        if self.use_adduct_mass:
+            dictionary["adduct_mass_info_0"] = np.zeros(
+                (len_data, self.adduct_mass_info.shape[1]), dtype=np.float32
+            )
+            dictionary["adduct_mass_info_1"] = np.zeros(
+                (len_data, self.adduct_mass_info.shape[1]), dtype=np.float32
             )
 
         if self.use_fingerprints:
@@ -222,6 +239,14 @@ class CustomDatasetMultitasking(Dataset):
                     indexes_original_0
                 ].astype(np.float32)
                 dictionary["ion_method_1"][idx] = self.ion_method[
+                    indexes_original_1
+                ].astype(np.float32)
+
+            if self.use_adduct_mass:
+                dictionary["adduct_mass_info_0"][idx] = self.adduct_mass_info[
+                    indexes_original_0
+                ].astype(np.float32)
+                dictionary["adduct_mass_info_1"][idx] = self.adduct_mass_info[
                     indexes_original_1
                 ].astype(np.float32)
 
@@ -371,6 +396,21 @@ class CustomDatasetMultitasking(Dataset):
             spectrum_sample["ion_method_1"] = 0 * self.ion_method[
                 idx_1_original
             ].astype(np.float32)
+        if self.use_adduct_mass:
+            spectrum_sample["adduct_mass_info_0"] = self.adduct_mass_info[
+                idx_0_original
+            ].astype(np.float32)
+            spectrum_sample["adduct_mass_info_1"] = self.adduct_mass_info[
+                idx_1_original
+            ].astype(np.float32)
+        else:
+            spectrum_sample["adduct_mass_info_0"] = 0 * self.adduct_mass_info[
+                idx_0_original
+            ].astype(np.float32)
+            spectrum_sample["adduct_mass_info_1"] = 0 * self.adduct_mass_info[
+                idx_1_original
+            ].astype(np.float32)
+
         if self.training and (random.random() < self.prob_aug):
             # augmentation
             spectrum_sample = Augmentation.augment(

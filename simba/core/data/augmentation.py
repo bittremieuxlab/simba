@@ -256,14 +256,23 @@ class Augmentation:
 
 
    @staticmethod
-   def masking_metadata(data_sample, p_aug=0.5):
+   def masking_metadata(data_sample, p_aug=0.5, p_mask=0.5 * 64 / 63):
        """Mask metadata independently for each spectrum in the pair.
 
 
-       For each spectrum, p_aug is the probability of partial masking
+       For each spectrum, p_mask is the probability that masking is applied
+       at all; otherwise its metadata is left untouched. The default makes
+       P(no metadata masked | augmented) = 0.5, so with the dataset-level
+       prob_aug=0.5 a training spectrum keeps all its metadata 75% of the
+       time: 0.5 + 0.5 * ((1 - p_mask) + p_mask * 0.5 * 0.5**5) = 0.75.
+
+       When masking is applied, p_aug is the probability of partial masking
        (each metadata group is masked with probability 0.5); otherwise
        all optional metadata groups are masked. Polarity and charge
-       are kept together. Precursor mass is not masked.
+       are kept together. Precursor mass is not masked. The adduct mass
+       features reveal both the adduct and (via the charge used for the
+       neutral mass) the polarity, so they are masked whenever either the
+       adduct or the polarity group is masked.
        """
        metadata_groups = (
            ("ionmode", "precursor_charge"),
@@ -273,13 +282,20 @@ class Augmentation:
            ("ion_method",),
        )
        for suffix in ("_0", "_1"):
+           if random.random() >= p_mask:
+               continue
            mask_all = random.random() >= p_aug
+           masked = set()
            for group in metadata_groups:
                if mask_all or random.random() < 0.5:
+                   masked.update(group)
                    for field in group:
                        key = field + suffix
                        if key in data_sample:
                            data_sample[key] = 0 * data_sample[key]
+           key = "adduct_mass_info" + suffix
+           if key in data_sample and ({"adduct", "ionmode"} & masked):
+               data_sample[key] = 0 * data_sample[key]
        return data_sample
 
 

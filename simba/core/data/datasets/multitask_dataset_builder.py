@@ -4,7 +4,6 @@ import copy
 import numpy as np
 
 
-from simba.core.chemistry.chem_utils import ADDUCT_TO_MASS
 from simba.core.chemistry.tanimoto import Tanimoto
 from simba.core.data.datasets.multitask_dataset import (
    CustomDatasetMultitasking,
@@ -12,7 +11,13 @@ from simba.core.data.datasets.multitask_dataset import (
 from simba.core.data.encoding import (
    ION_ACTIVATION,
    IONIZATION_METHODS,
+   ADDUCT_MASS_FEATURES,
+   adduct_vocab_size,
+   ce_width,
+   encode_ce,
    encode_spectrum_adduct,
+   encode_spectrum_adduct_mass,
+   spectrum_adduct_status,
    encode_ionmode,
    encode_ion_activation,
    encode_ionization_method,
@@ -32,6 +37,30 @@ class MultitaskDataBuilder:
 
 
    @staticmethod
+   def _drop_unknown_adduct_spectra(df_smiles, adduct_unknown):
+       """Copy of df_smiles whose per-compound spectrum lists skip unknown adducts."""
+       df_smiles = df_smiles.copy()
+       n_dropped = 0
+       n_kept_fallback = 0
+       new_indexes = []
+       for idxs in df_smiles["indexes"]:
+           kept = [j for j in idxs if not adduct_unknown[j]]
+           if kept:
+               n_dropped += len(idxs) - len(kept)
+               new_indexes.append(kept)
+           else:
+               n_kept_fallback += 1
+               new_indexes.append(list(idxs))
+       df_smiles["indexes"] = new_indexes
+       logger.info(
+           f"drop_unknown_adducts: {n_dropped} spectra with unknown adducts removed "
+           f"({int(adduct_unknown.sum())} flagged); {n_kept_fallback} compounds kept "
+           "their unknown-adduct spectra because they have no other spectra"
+       )
+       return df_smiles
+
+
+   @staticmethod
    def from_molecule_pairs_to_dataset(
        molecule_pairs_input: MoleculePairsOpt,
        max_num_peaks: int,
@@ -44,6 +73,11 @@ class MultitaskDataBuilder:
        use_ion_method: bool = False,
        use_ion_mode: bool = False,
        mask_metadata: bool = True,
+       normalize_adduct_names: bool = False,
+       adduct_unknown_token: bool = False,
+       drop_unknown_adducts: bool = False,
+       use_adduct_mass: bool = False,
+       ce_present_flag: bool = False,
    ) -> CustomDatasetMultitasking:
        """
        Load data from molecule pairs into a Pytorch dataset for multitask learning.
@@ -66,6 +100,21 @@ class MultitaskDataBuilder:
            Use adduct information or not.
        use_ce: bool
            Use collision energy or not.
+       normalize_adduct_names: bool
+           Map alternative adduct spellings onto ADDUCT_TO_MASS keys.
+       adduct_unknown_token: bool
+           Encode adducts outside the vocabulary with an extra one-hot slot
+           instead of all zeros (all zeros then only means missing).
+       drop_unknown_adducts: bool
+           Remove spectra whose adduct is present but outside the vocabulary from
+           the spectra sampled for each compound. A compound whose spectra all
+           have unknown adducts keeps them, so no pair is lost.
+       use_adduct_mass: bool
+           Add adduct mass features (neutral mass, mass shift, number of
+           molecules, known flag); see encode_spectrum_adduct_mass.
+       ce_present_flag: bool
+           Add a second CE column that is 1 when the CE is known, so a missing
+           CE is distinguishable from CE = 0; see encode_ce.
 
 
        Returns
@@ -120,11 +169,19 @@ class MultitaskDataBuilder:
        adduct = np.zeros(
            (
                len(molecule_pairs.original_spectra),
-               len(ADDUCT_TO_MASS.keys()),
+               adduct_vocab_size(adduct_unknown_token),
            ),
            dtype=np.float32,
        )
-       ce = np.zeros((len(molecule_pairs.original_spectra), 1), dtype=np.int32)
+       adduct_unknown = np.zeros(len(molecule_pairs.original_spectra), dtype=bool)
+       adduct_mass_info = np.zeros(
+           (len(molecule_pairs.original_spectra), len(ADDUCT_MASS_FEATURES)),
+           dtype=np.float32,
+       )
+       ce = np.zeros(
+           (len(molecule_pairs.original_spectra), ce_width(ce_present_flag)),
+           dtype=np.float32,
+       )
        ia = np.zeros(
            (
                len(molecule_pairs.original_spectra),
@@ -161,14 +218,22 @@ class MultitaskDataBuilder:
                precursor_charge[i] = spec.precursor_charge
                ionmode[i] = encode_ionmode(getattr(spec, "ionmode", None))
            if use_adduct:
-               adduct[i] = encode_spectrum_adduct(spec)
+               adduct[i] = encode_spectrum_adduct(
+                   spec,
+                   normalize=normalize_adduct_names,
+                   unknown_token=adduct_unknown_token,
+               )
+               if drop_unknown_adducts:
+                   adduct_unknown[i] = (
+                       spectrum_adduct_status(spec, normalize=normalize_adduct_names)[1]
+                       == "unknown"
+                   )
+           if use_adduct_mass:
+               adduct_mass_info[i] = encode_spectrum_adduct_mass(spec)
 
 
            if use_ce:
-               if (spec.ce is None) or (spec.ce == "None"):
-                   ce[i] = 0  # TODO: array dtype -> int
-               else:
-                   ce[i] = spec.ce
+               ce[i] = encode_ce(spec, present_flag=ce_present_flag)
 
 
            if use_ion_activation:
@@ -228,6 +293,13 @@ class MultitaskDataBuilder:
        }
 
 
+       df_smiles = molecule_pairs_input.df_smiles
+       if use_adduct and drop_unknown_adducts and adduct_unknown.any():
+           df_smiles = MultitaskDataBuilder._drop_unknown_adduct_spectra(
+               df_smiles, adduct_unknown
+           )
+
+
        return CustomDatasetMultitasking(
            dictionary_data,
            training=training,
@@ -235,7 +307,7 @@ class MultitaskDataBuilder:
            intensity=intensity,
            precursor_mass=precursor_mass,
            precursor_charge=precursor_charge,
-           df_smiles=molecule_pairs_input.df_smiles,
+           df_smiles=df_smiles,
            use_fingerprints=use_fingerprints,
            fingerprint_0=fingerprint_0,
            max_num_peaks=max_num_peaks,
@@ -250,6 +322,8 @@ class MultitaskDataBuilder:
            use_ion_method=use_ion_method,
            ion_method=im,
            mask_metadata=mask_metadata,
+           use_adduct_mass=use_adduct_mass,
+           adduct_mass_info=adduct_mass_info,
        )
 
 

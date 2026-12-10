@@ -20,10 +20,12 @@ matplotlib.use("Agg") if "--show" not in __import__("sys").argv else None
 import matplotlib.pyplot as plt
 import numpy as np
 from hydra import compose, initialize_config_dir
+from omegaconf import open_dict
 from rdkit import Chem
 from tqdm.auto import tqdm
 
 from simba.analog_discovery.simba_analog_discovery import AnalogDiscovery
+from simba.core.data.encoding import CE_KEYS
 from simba.core.data.preprocessor import Preprocessor
 from simba.core.models.simba_model import Simba
 from simba.utils.config_utils import get_config_path
@@ -121,6 +123,36 @@ MIN_MATCHED_PEAKS = 1
 import argparse
 
 
+# Metadata model inputs. Names map to model.features.use_<name> / model.features.<option>.
+METADATA_FEATURE_CHOICES = (
+    "ce",
+    "ion_mode",
+    "adduct",
+    "ion_method",
+    "ion_activation",
+    "adduct_mass",
+)
+LEGACY_METADATA_FEATURES = ("ce", "ion_mode", "adduct", "ion_method", "ion_activation")
+METADATA_OPTION_CHOICES = (
+    "normalize_adduct_names",
+    "adduct_unknown_token",
+    "ce_present_flag",
+)
+METADATA_PRESETS = {
+    "legacy": (LEGACY_METADATA_FEATURES, ()),
+    "v2": (
+        ("ce", "ion_mode", "adduct", "ion_activation", "adduct_mass"),
+        ("normalize_adduct_names", "adduct_unknown_token", "ce_present_flag"),
+    ),
+}
+MASKABLE_METADATA = ["ionization_method", "ion_activation", "ce", "adduct"]
+# Raw MGF params keys read as a fallback by the encoders (see simba.core.data.encoding).
+METADATA_PARAM_KEYS = {
+    "ce": CE_KEYS,
+    "adduct": ("adduct",),
+}
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument(
     "--baseline-checkpoint",
@@ -205,18 +237,59 @@ parser.add_argument(
     "--mask-query-metadata",
     nargs="*",
     default=[],
-    choices=["ionization_method", "ion_activation", "ce"],
+    choices=MASKABLE_METADATA,
     help="Metadata fields hidden from the SIMBA metadata model for the query spectra (encoded as missing, "
-    "as in training-time masking). Evaluation is unaffected.",
+    "as in training-time masking). 'adduct' hides the adduct one-hot and the adduct mass features. "
+    "Evaluation is unaffected.",
 )
 parser.add_argument(
     "--mask-reference-metadata",
     nargs="*",
     default=[],
-    choices=["ionization_method", "ion_activation", "ce"],
+    choices=MASKABLE_METADATA,
     help="As --mask-query-metadata, for the reference spectra.",
 )
+parser.add_argument(
+    "--metadata-features",
+    nargs="+",
+    default=list(LEGACY_METADATA_FEATURES),
+    choices=list(METADATA_FEATURE_CHOICES),
+    help="Metadata inputs of the metadata checkpoint (model.features.use_<name>). Default: the five "
+    "inputs of the 2026-11/12 checkpoints. Models trained without ionization method: drop ion_method.",
+)
+parser.add_argument(
+    "--metadata-options",
+    nargs="*",
+    default=[],
+    choices=list(METADATA_OPTION_CHOICES),
+    help="Encoding options the metadata checkpoint was trained with (model.features.<name>).",
+)
+parser.add_argument(
+    "--metadata-preset",
+    choices=sorted(METADATA_PRESETS),
+    default=None,
+    help="Shortcut for --metadata-features/--metadata-options. 'v2' = models from "
+    "run_scripts_tfs/ms2_merged_train_v2_masked.sh (no ionization method, adduct fixes, adduct mass, "
+    "CE-present flag).",
+)
+parser.add_argument(
+    "--output-dir",
+    default=None,
+    help="Write all results (pickles, TSVs, figures and their CSVs) to this folder instead of "
+    "/data/simba_files_/ (pickles/TSVs) and /data/paper_graphs/ (figures). The reference-spectra "
+    "cache stays in /data/simba_files_/spectra_cache.",
+)
+parser.add_argument(
+    "--run-tag",
+    default="",
+    help="Text appended to the output file names, e.g. the model name, so runs with different "
+    "checkpoints do not overwrite each other.",
+)
 args = parser.parse_args()
+if args.metadata_preset is not None:
+    args.metadata_features, args.metadata_options = (
+        list(v) for v in METADATA_PRESETS[args.metadata_preset]
+    )
 TANIMOTO_PREFILTER = args.tanimoto_prefilter
 TOP10_TANIMOTO_PREFILTER = args.top10_tanimoto_prefilter
 TANIMOTO_THRESHOLD = args.tanimoto_threshold
@@ -247,6 +320,8 @@ if args.mask_query_metadata:
     SUFIX += "_qmask_" + "-".join(sorted(args.mask_query_metadata))
 if args.mask_reference_metadata:
     SUFIX += "_rmask_" + "-".join(sorted(args.mask_reference_metadata))
+if args.run_tag:
+    SUFIX += "_" + args.run_tag.strip("_")
 SUFIX += "_with_cosine" if args.modified_cosine else "_simba_only"
 if args.library_densification:
     SUFIX += "_densification"
@@ -254,6 +329,11 @@ TOP_K = 10
 RANDOM_SEED = 42
 OUTPUT_DIR = "/data/simba_files_/"
 FIGURE_DIR = "/data/paper_graphs/"  # figures (and their summary CSVs) go here; pickles/TSVs stay in OUTPUT_DIR
+SPECTRA_CACHE_DIR = os.path.join(OUTPUT_DIR, "spectra_cache")  # shared across runs
+if args.output_dir:
+    OUTPUT_DIR = FIGURE_DIR = os.path.join(os.path.abspath(args.output_dir), "")
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+print(f"Results: {OUTPUT_DIR} | figures: {FIGURE_DIR}")
 if USE_TFS_SPECTRA:
     OUTPUT_PICKLE_FILE = os.path.join(
         OUTPUT_DIR, f"analog_discovery_simba_modified_cosine_results_tf_{SUFIX}.pkl"
@@ -329,20 +409,73 @@ cfg.model.features.use_ce
 model_location = args.metadata_checkpoint
 baseline_model_location = args.baseline_checkpoint
 baseline_cfg = copy.deepcopy(cfg)
-for feature in (
-    "use_ce",
-    "use_ion_mode",
-    "use_adduct",
-    "use_ion_method",
-    "use_ion_activation",
-):
-    setattr(baseline_cfg.model.features, feature, False)
-    if feature in baseline_cfg.model:
-        setattr(baseline_cfg.model, feature, False)
-    setattr(cfg.model.features, feature, True)
-    if feature in cfg.model:
-        setattr(cfg.model, feature, True)
+with open_dict(cfg), open_dict(baseline_cfg):
+    for name in METADATA_FEATURE_CHOICES:
+        feature = f"use_{name}"
+        # The baseline has no metadata inputs; the metadata model uses --metadata-features.
+        baseline_cfg.model.features[feature] = False
+        cfg.model.features[feature] = name in args.metadata_features
+        for c in (baseline_cfg, cfg):
+            if feature in c.model:
+                c.model[feature] = c.model.features[feature]
+    for option in METADATA_OPTION_CHOICES:
+        baseline_cfg.model.features[option] = False
+        cfg.model.features[option] = option in args.metadata_options
 baseline_cfg.model.features.use_only_protonized_adducts = False
+print(
+    f"Metadata model inputs: {sorted(args.metadata_features)}; "
+    f"options: {sorted(args.metadata_options)}"
+)
+
+
+def check_checkpoint_matches_cfg(checkpoint, model_cfg, label):
+    """Fail if the checkpoint's metadata layers do not match the configured inputs.
+
+    Models are loaded with strict=False: a mismatch otherwise surfaces as a shape
+    error deep in scoring or, when the checkpoint has no metadata layers, as randomly
+    initialised layers without any error.
+    """
+    import torch
+
+    from simba.core.data.encoding import adduct_vocab_size, ce_width
+
+    f = model_cfg.model.features
+    uses_metadata = any(
+        bool(f[f"use_{n}"]) for n in METADATA_FEATURE_CHOICES
+    )
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False)["state_dict"]
+    fc1 = state.get("spectrum_encoder.metadata_fc1.weight")
+    emb = state.get("spectrum_encoder.adduct_embedding.weight")
+    if not uses_metadata:
+        if fc1 is not None:
+            raise ValueError(f"{label}: checkpoint has metadata layers but no metadata inputs are set")
+        return
+    if fc1 is None:
+        raise ValueError(f"{label}: checkpoint has no metadata layers but metadata inputs are set")
+    expected = (
+        1
+        + 2 * bool(f.use_ion_mode)
+        + 8 * bool(f.use_adduct)
+        + 4 * bool(f.use_adduct_mass)
+        + ce_width(bool(f.ce_present_flag)) * bool(f.use_ce)
+        + 2 * bool(f.use_ion_activation)
+        + 3 * bool(f.use_ion_method)
+    )
+    problems = []
+    if fc1.shape[1] != expected:
+        problems.append(f"metadata input size {fc1.shape[1]} in checkpoint, {expected} configured")
+    vocab = adduct_vocab_size(bool(f.adduct_unknown_token))
+    if emb is not None and emb.shape[0] != vocab:
+        problems.append(f"{emb.shape[0]} adduct embeddings in checkpoint, {vocab} configured")
+    if problems:
+        raise ValueError(
+            f"{label} checkpoint {checkpoint} does not match --metadata-features/--metadata-options: "
+            + "; ".join(problems)
+        )
+
+
+check_checkpoint_matches_cfg(baseline_model_location, baseline_cfg, "Baseline")
+check_checkpoint_matches_cfg(model_location, cfg, "Metadata")
 
 
 # reference_file = "/data/tutorial_files/MassSpecGym.mgf"
@@ -396,7 +529,7 @@ def load_spectra_cached(file_name, cfg, **kwargs):
         )
     )
     digest = hashlib.sha256(key.encode()).hexdigest()[:20]
-    cache_dir = os.path.join(OUTPUT_DIR, "spectra_cache")
+    cache_dir = SPECTRA_CACHE_DIR
     cache_file = os.path.join(cache_dir, f"{os.path.basename(file_name)}.{digest}.pkl")
     if os.path.isfile(cache_file):
         print(f"Loading cached spectra: {cache_file}", flush=True)
@@ -2635,6 +2768,8 @@ for method in SCORING_METHODS:
             cache_embeddings=True,
         )
         # Optionally hide metadata fields from the metadata model (encoded as missing); restored right after scoring.
+        # CE and adduct fall back to the raw params when the attribute is missing, so
+        # those keys are hidden too.
         _masked = []
         if method == "simba_metadata":
             for _spectra, _fields in (
@@ -2645,6 +2780,11 @@ for method in SCORING_METHODS:
                     for _f in _fields:
                         _masked.append((_s, _f, getattr(_s, _f, None)))
                         setattr(_s, _f, None)
+                        _params = getattr(_s, "params", None)
+                        if isinstance(_params, dict):
+                            for _k in METADATA_PARAM_KEYS.get(_f, ()):
+                                if _k in _params:
+                                    _masked.append((_params, _k, _params.pop(_k)))
             if _masked:
                 print(
                     f"Masked for simba_metadata: query={args.mask_query_metadata} reference={args.mask_reference_metadata}",
@@ -2655,8 +2795,11 @@ for method in SCORING_METHODS:
                 all_spectrums_query, all_spectrums_reference
             )
         finally:
-            for _s, _f, _v in _masked:
-                setattr(_s, _f, _v)
+            for _s, _f, _v in reversed(_masked):
+                if isinstance(_s, dict):
+                    _s[_f] = _v
+                else:
+                    setattr(_s, _f, _v)
         simba_model = None
     else:
         result = score_modified_cosine_matrix(

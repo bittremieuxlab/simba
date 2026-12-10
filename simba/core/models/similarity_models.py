@@ -3,6 +3,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 
 from simba.core.data.weighted_sampling import SimilarityWeightSampler
 from simba.core.models.spectrum_encoder import (
@@ -48,6 +49,8 @@ class SimilarityModel(pl.LightningModule):
         use_ion_activation=False,
         use_ion_method=False,
         use_ion_mode=False,
+        adduct_unknown_token=False,
+        use_adduct_mass=False,
     ):
         """Initialize the CCSPredictor"""
         super().__init__()
@@ -65,6 +68,7 @@ class SimilarityModel(pl.LightningModule):
         self.use_ion_activation = use_ion_activation
         self.use_ion_method = use_ion_method
         self.use_ion_mode = use_ion_mode
+        self.use_adduct_mass = use_adduct_mass
 
         self.spectrum_encoder = SpectrumTransformerEncoderCustom(
             d_model=d_model,
@@ -75,6 +79,8 @@ class SimilarityModel(pl.LightningModule):
             use_ion_activation=use_ion_activation,
             use_ion_method=use_ion_method,
             use_ion_mode=use_ion_mode,
+            adduct_unknown_token=adduct_unknown_token,
+            use_adduct_mass=use_adduct_mass,
         )
 
         self.regression_loss = nn.MSELoss()
@@ -135,6 +141,10 @@ class SimilarityModel(pl.LightningModule):
         if self.use_ion_method:
             kwargs_0["ion_method"] = batch["ion_method_0"].float()
             kwargs_1["ion_method"] = batch["ion_method_1"].float()
+
+        if self.use_adduct_mass:
+            kwargs_0["adduct_mass_info"] = batch["adduct_mass_info_0"].float()
+            kwargs_1["adduct_mass_info"] = batch["adduct_mass_info_1"].float()
 
         # ensure there are no nans
         batch["mz_0"] = torch.nan_to_num(batch["mz_0"], nan=0.0, posinf=0.0, neginf=0.0)
@@ -366,6 +376,8 @@ class SimilarityModelMultitask(SimilarityModel):
         use_ion_activation=False,
         use_ion_method=False,
         use_ion_mode=False,
+        adduct_unknown_token=False,
+        use_adduct_mass=False,
         use_contrastive_loss=False,
         contrastive_loss_weight=1.0,
         contrastive_temperature=0.07,
@@ -386,6 +398,8 @@ class SimilarityModelMultitask(SimilarityModel):
             use_ion_activation=use_ion_activation,
             use_ion_method=use_ion_method,
             use_ion_mode=use_ion_mode,
+            adduct_unknown_token=adduct_unknown_token,
+            use_adduct_mass=use_adduct_mass,
         )
         self.weights = weights
 
@@ -537,6 +551,10 @@ class SimilarityModelMultitask(SimilarityModel):
             )
             kwargs_0["ion_method"] = batch["ion_method_0"].float()
             kwargs_1["ion_method"] = batch["ion_method_1"].float()
+
+        if self.use_adduct_mass:
+            kwargs_0["adduct_mass_info"] = batch["adduct_mass_info_0"].float()
+            kwargs_1["adduct_mass_info"] = batch["adduct_mass_info_1"].float()
         # intensity and mz
         batch["intensity_0"] = torch.nan_to_num(
             batch["intensity_0"], nan=0.0, posinf=0.0, neginf=0.0
@@ -863,6 +881,18 @@ class EmbeddingExtractor(pl.LightningModule):
                 use_ion_activation=self.config.model.features.use_ion_activation,
                 use_ion_method=self.config.model.features.use_ion_method,
                 use_ion_mode=self.config.model.features.use_ion_mode,
+                adduct_unknown_token=bool(
+                    OmegaConf.select(
+                        self.config,
+                        "model.features.adduct_unknown_token",
+                        default=False,
+                    )
+                ),
+                use_adduct_mass=bool(
+                    OmegaConf.select(
+                        self.config, "model.features.use_adduct_mass", default=False
+                    )
+                ),
             )
 
         else:
@@ -879,6 +909,18 @@ class EmbeddingExtractor(pl.LightningModule):
                 use_ion_activation=self.config.model.features.use_ion_activation,
                 use_ion_method=self.config.model.features.use_ion_method,
                 use_ion_mode=self.config.model.features.use_ion_mode,
+                adduct_unknown_token=bool(
+                    OmegaConf.select(
+                        self.config,
+                        "model.features.adduct_unknown_token",
+                        default=False,
+                    )
+                ),
+                use_adduct_mass=bool(
+                    OmegaConf.select(
+                        self.config, "model.features.use_adduct_mass", default=False
+                    )
+                ),
             )
 
     def forward(self, batch):
@@ -901,6 +943,8 @@ class EmbeddingExtractor(pl.LightningModule):
             kwargs["ion_activation"] = batch["ion_activation"].float()
         if "ion_method" in batch:
             kwargs["ion_method"] = batch["ion_method"].float()
+        if "adduct_mass_info" in batch:
+            kwargs["adduct_mass_info"] = batch["adduct_mass_info"].float()
 
         emb, _ = self.model(
             mz_array=batch["mz"].float(),

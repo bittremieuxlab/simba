@@ -6,13 +6,15 @@ import numpy as np
 
 from simba.core.data.datasets.encoder_dataset import CustomDatasetEncoder
 from simba.core.data.preprocessor import Preprocessor
-from simba.core.chemistry.chem_utils import (
-   ADDUCT_TO_MASS,
-)
 from simba.core.data.encoding import (
    IONIZATION_METHODS,
    ION_ACTIVATION,
+   ADDUCT_MASS_FEATURES,
+   adduct_vocab_size,
+   ce_width,
+   encode_ce,
    encode_spectrum_adduct,
+   encode_spectrum_adduct_mass,
    encode_ionmode,
    encode_ionization_method,
    encode_ion_activation,
@@ -21,7 +23,13 @@ from simba.core.data.encoding import (
 
 
 
-def prepare_encoder_dataset(spectra, max_num_peaks=100):
+def prepare_encoder_dataset(
+   spectra,
+   max_num_peaks=100,
+   normalize_adduct_names=False,
+   adduct_unknown_token=False,
+   ce_present_flag=False,
+):
    """
    Preprocess spectra and create encoder dataset.
 
@@ -29,6 +37,11 @@ def prepare_encoder_dataset(spectra, max_num_peaks=100):
    Args:
        spectra: Input spectra to preprocess
        max_num_peaks: Maximum number of peaks to keep per spectrum
+       normalize_adduct_names: Map alternative adduct spellings onto the vocabulary
+       adduct_unknown_token: Extra one-hot slot for adducts outside the vocabulary
+           (must match the model's model.features.adduct_unknown_token)
+       ce_present_flag: Add a CE-known column (must match the model's
+           model.features.ce_present_flag)
 
 
    Returns:
@@ -48,8 +61,13 @@ def prepare_encoder_dataset(spectra, max_num_peaks=100):
   
    # Metadata fields (initialized with default values)
    ionmode = np.zeros((len(spectra), 1), dtype=np.float32)
-   adduct = np.zeros((len(spectra), len(ADDUCT_TO_MASS.keys())), dtype=np.float32)
-   ce = np.zeros((len(spectra), 1), dtype=np.int32)
+   adduct = np.zeros(
+       (len(spectra), adduct_vocab_size(adduct_unknown_token)), dtype=np.float32
+   )
+   adduct_mass_info = np.zeros(
+       (len(spectra), len(ADDUCT_MASS_FEATURES)), dtype=np.float32
+   )
+   ce = np.zeros((len(spectra), ce_width(ce_present_flag)), dtype=np.float32)
    ia = np.zeros((len(spectra), len(ION_ACTIVATION)), dtype=np.int32)
    im = np.zeros((len(spectra), len(IONIZATION_METHODS)), dtype=np.int32)
 
@@ -72,14 +90,17 @@ def prepare_encoder_dataset(spectra, max_num_peaks=100):
        # Extract metadata if available
        # Ion mode and adduct use the same encoding as the pair dataset.
        ionmode[i] = encode_ionmode(getattr(spectrum, "ionmode", None))
-       adduct[i] = encode_spectrum_adduct(spectrum)
+       adduct[i] = encode_spectrum_adduct(
+           spectrum,
+           normalize=normalize_adduct_names,
+           unknown_token=adduct_unknown_token,
+       )
+       # Only read by the model when model.features.use_adduct_mass is on.
+       adduct_mass_info[i] = encode_spectrum_adduct_mass(spectrum)
 
 
        # Collision Energy
-       if hasattr(spectrum, 'ce') and spectrum.ce is not None and spectrum.ce != "None":
-           ce[i] = spectrum.ce
-       else:
-           ce[i] = 0
+       ce[i] = encode_ce(spectrum, present_flag=ce_present_flag)
       
        # Ion Activation
        if hasattr(spectrum, 'ion_activation') and spectrum.ion_activation is not None and spectrum.ion_activation != "None":
@@ -105,6 +126,7 @@ def prepare_encoder_dataset(spectra, max_num_peaks=100):
        "precursor_charge": precursor_charge,
        "ionmode": ionmode,
        "adduct": adduct,
+       "adduct_mass_info": adduct_mass_info,
        "ce": ce,
        "ion_activation": ia,
        "ion_method": im,

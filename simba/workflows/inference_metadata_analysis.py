@@ -3,6 +3,7 @@
 import copy
 import os
 import sys
+import traceback
 from pathlib import Path
 
 import hydra
@@ -16,13 +17,14 @@ import pandas as pd
 import torch
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from scipy.stats import spearmanr
 from torch.utils.data import DataLoader
 
 import simba.core.data.molecule_pairs
 import simba.core.data.spectrum
 from simba.core.data.datasets.multitask_dataset_builder import MultitaskDataBuilder
+from simba.core.data.encoding import adduct_options_from_cfg, ce_options_from_cfg
 from simba.core.training.train_utils import TrainUtils
 from simba.workflows.inference import (
     load_inference_data,
@@ -73,6 +75,25 @@ def set_flags(cfg, active):
         cfg.model.features[flag] = int(flag in active)
 
 
+def load_baseline_model(cfg, directory):
+    """Load the baseline (no metadata) model.
+
+    set_flags only covers ALL_FLAGS; use_adduct_mass is not a separate variant flag (its
+    inputs are zeroed with the adduct and polarity flags, see FLAG_ARRAYS), so it is
+    switched off here as well, otherwise the baseline would be built with metadata layers
+    that its checkpoint does not have.
+    """
+    set_flags(cfg, set())
+    saved = OmegaConf.select(cfg, "model.features.use_adduct_mass", default=False)
+    with open_dict(cfg):
+        cfg.model.features.use_adduct_mass = 0
+    try:
+        return load_model_for_inference(cfg, str(checkpoint_file(cfg, directory)))
+    finally:
+        with open_dict(cfg):
+            cfg.model.features.use_adduct_mass = saved
+
+
 def checkpoint_file(cfg, directory):
     path = Path(directory) / (
         "last.ckpt" if cfg.inference.use_last_model else cfg.checkpoints.best_model_name
@@ -102,9 +123,12 @@ def select_pairs(cfg, ed, mc):
 # Dataset arrays each feature flag controls. The builder leaves them all-zero when the flag
 # is off (precursor charge is gated by the polarity flag), so zeroing them on a dataset built
 # with every flag on reproduces the per-flag build exactly, without re-preprocessing spectra.
+# The adduct mass features (adduct_mass_info) are zeroed with both the adduct and the
+# polarity flags, mirroring training-time masking. They are only fed to the model when
+# model.features.use_adduct_mass is on.
 FLAG_ARRAYS = {
-    "use_adduct": ("adduct_mass",),
-    "use_ion_mode": ("ionmode", "precursor_charge"),
+    "use_adduct": ("adduct_mass", "adduct_mass_info"),
+    "use_ion_mode": ("ionmode", "precursor_charge", "adduct_mass_info"),
     "use_ce": ("ce",),
     "use_ion_activation": ("ion_activation",),
     "use_ion_method": ("ion_method",),
@@ -120,6 +144,12 @@ def full_dataset(cfg, pairs):
             training=False,
             max_num_peaks=int(cfg.model.transformer.context_length),
             **dict.fromkeys(ALL_FLAGS, 1),
+            normalize_adduct_names=adduct_options_from_cfg(cfg)[
+                "normalize_adduct_names"
+            ],
+            adduct_unknown_token=adduct_options_from_cfg(cfg)["adduct_unknown_token"],
+            use_adduct_mass=True,
+            **ce_options_from_cfg(cfg),
         )
         zeros = {
             a: np.zeros_like(getattr(ds, a))
@@ -204,27 +234,107 @@ def metadata_for_pairs(pairs):
     return pd.DataFrame(records, columns=[f"{f}_{s}" for s in (0, 1) for f in FIELDS])
 
 
+def inference_device(cfg):
+    accelerator = str(OmegaConf.select(cfg, "inference.accelerator", default="auto"))
+    use_gpu = accelerator in ("gpu", "cuda") or (
+        accelerator == "auto" and torch.cuda.is_available()
+    )
+    return torch.device("cuda" if use_gpu and torch.cuda.is_available() else "cpu")
+
+
+@torch.no_grad()
+def cached_pair_predictions(cfg, model, dl):
+    """Pair predictions computed from embeddings encoded once per spectrum.
+
+    Equivalent to running the model on every pair: the spectrum encoder sees one
+    spectrum at a time, so each embedding depends only on that spectrum's inputs.
+    For evaluation (training=False) a pair always uses the first spectrum of its
+    first compound and the last spectrum of its second compound, so encoding the
+    pairs (u, u) for every compound u yields both spectra each compound can
+    contribute. These come from the dataset's own __getitem__ (same metadata
+    zeroing, intensity normalisation and model forward), and the pair heads
+    (compute_from_embeddings) are then run on the cached embeddings. The number
+    of encodings drops from 2 x pairs to 2 x compounds.
+
+    Returns:
+        (ed_logits, mces_pred) as numpy arrays in pair order.
+    """
+    ds = dl.dataset
+    if ds.training:
+        raise ValueError("cached_pair_predictions needs an evaluation dataset")
+    u0 = np.asarray(ds.data["index_unique_0"]).reshape(-1).astype(np.int64)
+    u1 = np.asarray(ds.data["index_unique_1"]).reshape(-1).astype(np.int64)
+    compounds = np.unique(np.concatenate([u0, u1]))
+    position = np.searchsorted(compounds, np.arange(compounds.max() + 1))
+
+    device = inference_device(cfg)
+    model = model.to(device).eval()
+    batch_size = int(cfg.inference.batch_size)
+
+    # Encode the pairs (u, u): side 0 = first spectrum of u, side 1 = last spectrum of u.
+    enc = copy.copy(ds)
+    col = compounds.astype(np.float64).reshape(-1, 1)
+    zeros = np.zeros((len(compounds), 1), dtype=np.float32)
+    enc.data = {
+        "index_unique_0": col,
+        "index_unique_1": col,
+        "ed": zeros,
+        "mces": zeros,
+    }
+    enc.keys = list(enc.data)
+    first, last = [], []
+    for batch in DataLoader(
+        enc, batch_size=batch_size, shuffle=False, num_workers=dl.num_workers
+    ):
+        batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
+        *_, emb0, emb1 = model(batch, return_spectrum_output=True)
+        first.append(emb0)
+        last.append(emb1)
+    first, last = torch.cat(first), torch.cat(last)
+
+    # Pair heads on the cached embeddings (cheap compared with encoding).
+    ed_parts, mc_parts = [], []
+    head_batch = max(batch_size, 4096)
+    for start in range(0, len(u0), head_batch):
+        i0 = torch.as_tensor(position[u0[start : start + head_batch]], device=device)
+        i1 = torch.as_tensor(position[u1[start : start + head_batch]], device=device)
+        out = model.compute_from_embeddings(first[i0], last[i1])
+        ed_parts.append(out[0].detach().cpu().numpy())
+        mc_parts.append(out[1].detach().cpu().numpy().reshape(-1))
+    return np.concatenate(ed_parts), np.concatenate(mc_parts)
+
+
 def infer_variant(cfg, model, pairs, label):
     dl_ed, dl_mc = [make_loader(cfg, pairs[t]) for t in ("ed", "mces")]
-    pe, pm = core_run_inference(cfg, model, dl_ed, dl_mc)
-    ed = (
-        np.concatenate([np.asarray(b[0].detach().cpu()) for b in pe])
-        .argmax(axis=1)
-        .astype(float)
-    )
-    mc = np.concatenate(
-        [np.asarray(b[1].detach().cpu()).reshape(-1) for b in pm]
-    ).astype(float)
-    ye, _ = ground_truth(dl_ed)
+    if OmegaConf.select(cfg, "analysis.cached_embeddings", default=True):
+        ed_logits, _ = cached_pair_predictions(cfg, model, dl_ed)
+        _, mc = cached_pair_predictions(cfg, model, dl_mc)
+        ed = ed_logits.argmax(axis=1).astype(float)
+        mc = mc.astype(float)
+    else:
+        # Original path: the model runs on every pair (slow; kept for checking).
+        pe, pm = core_run_inference(cfg, model, dl_ed, dl_mc)
+        ed = (
+            np.concatenate([np.asarray(b[0].detach().cpu()) for b in pe])
+            .argmax(axis=1)
+            .astype(float)
+        )
+        mc = np.concatenate(
+            [np.asarray(b[1].detach().cpu()).reshape(-1) for b in pm]
+        ).astype(float)
+    ye, ye_mces = ground_truth(dl_ed)
     _, ym = ground_truth(dl_mc)
     if not cfg.data.use_tanimoto:
         scale = float(cfg.data.mces20_max_value)
         ym, mc = scale * (1 - ym), scale * (1 - mc)
+        ye_mces = scale * (1 - ye_mces)
     result = {}
-    for task, y, p in [("ed", ye, ed), ("mces", ym, mc)]:
+    for task, y, p, d in [("ed", ye, ed, ye_mces), ("mces", ym, mc, ym)]:
         if len(y) != len(p) or len(y) != len(pairs[task].pair_distances):
             raise ValueError(f"{label}: {task} pair/prediction length mismatch")
-        result[task] = {"true": y, "pred": p}
+        # "mces_distance": true MCES distance of each pair (also for the ED pairs),
+        # used to restrict the analysis to structurally similar pairs.
+        result[task] = {"true": y, "pred": p, "mces_distance": d}
     print(f"Finished {label}", flush=True)
     return result
 
@@ -254,6 +364,15 @@ def shared_masks(results, reference):
             raise ValueError(f"No shared finite {task} pairs")
         masks[task] = mask
     return masks
+
+
+def high_similarity_masks(masks, reference, threshold):
+    """Restrict masks to pairs whose true MCES distance is below threshold."""
+    out = {}
+    for task in ("mces", "ed"):
+        d = np.asarray(reference[task]["mces_distance"], dtype=float)
+        out[task] = masks[task] & np.isfinite(d) & (d < threshold)
+    return out
 
 
 def summarize(result, masks):
@@ -442,7 +561,15 @@ def save_figure(fig, path):
     plt.close(fig)
 
 
-def plot_composite(overall, strata, common, sensitivity, output):
+def plot_composite(
+    overall,
+    strata,
+    common,
+    sensitivity,
+    output,
+    subset_label=None,
+    sensitivity_title="Metadata category sensitivity analysis",
+):
     n = max(1, len(strata[["field", "regime"]].drop_duplicates()))
     middle = max(6, 0.48 * n + 2)
     fig = plt.figure(figsize=(12, 3.3 + middle + 3.4), layout="constrained")
@@ -452,7 +579,15 @@ def plot_composite(overall, strata, common, sensitivity, output):
     axb = fig.add_subplot(gs[1, :])
     axd = fig.add_subplot(gs[2, :])
     ylim = max(1, pd.concat([overall.mae, common.mae]).max()) * 1.25
-    plot_two_tasks(axa, overall, "a", "Global held-out performance", ylim)
+    plot_two_tasks(
+        axa,
+        overall,
+        "a",
+        "Held-out performance, selected pairs"
+        if subset_label
+        else "Global held-out performance",
+        ylim,
+    )
     plot_two_tasks(axc, common, "c", "Common-regime preservation", ylim)
     axc.set_xlabel("[M+H]+ → [M+H]+ only")
     delta = common.drop_duplicates("task").set_index("task").mae_improvement
@@ -466,13 +601,15 @@ def plot_composite(overall, strata, common, sensitivity, output):
         fontsize=9,
     )
     plot_strata(axb, strata)
-    plot_sensitivity(axd, sensitivity)
+    plot_sensitivity(axd, sensitivity, title=sensitivity_title)
     axa.legend(
         handles=[Patch(facecolor=c, label=lab) for _, _, c, lab in STYLES],
         loc="upper right",
         fontsize=7,
         frameon=False,
     )
+    if subset_label:
+        fig.suptitle(subset_label, fontweight="bold")
     save_figure(fig, output / "metadata_conditioning_performance")
 
 
@@ -504,7 +641,8 @@ def numeric_ce(v):
 
 
 def read_ce(params):
-    for key in ("ce", "CE"):
+    # Stepped/ranged CEs stay NaN here on purpose: they are not one matchable condition.
+    for key in ("ce", "CE", "collision_energy"):
         value = numeric_ce(params.get(key))
         if np.isfinite(value):
             return value
@@ -601,7 +739,7 @@ def build_matched_pairs(pairs, cfg, task, seed=0):
     max_spectra_same = int(sel("matched_max_spectra_same_compound", 16))
     max_rel = int(sel("matched_max_relationships", 3000))
     max_cmp = int(sel("matched_max_compounds", 3000))
-    divergent = float(sel("ce_divergent", 20))
+    divergent = float(sel("ce_divergent", 100))
     ce_match = float(sel("ce_match", 5))
     rng = np.random.default_rng(seed)
     originals = pairs.original_spectra
@@ -718,7 +856,7 @@ def matched_observations(
     models,
     masks,
     similar=5.0,
-    divergent=20.0,
+    divergent=100.0,
     ce_match=5.0,
     output=None,
     ce_block_width=10.0,
@@ -1035,11 +1173,38 @@ def plot_robustness(obs, output, simulated=False):
         + "Acquisition-induced structural-distance errors"
     )
     save_figure(fig, output / "acquisition_robustness_violins")
-    # Select examples by joint centrality, never by improvement ranking.
-    fig, axes = plt.subplots(2, 2, figsize=(10, 6), layout="constrained")
+    selected, audits = plot_robustness_examples(
+        agg, output / "acquisition_robustness_example", EXPERIMENTS, simulated
+    )
+    pd.DataFrame(selected).to_csv(
+        output / "robustness_selected_examples.csv", index=False
+    )
+    if audits:
+        pd.concat(audits, ignore_index=True).to_csv(
+            output / "robustness_example_selection_audit.csv", index=False
+        )
+    # Same figure restricted to the two same-compound panels.
+    plot_robustness_examples(
+        agg,
+        output / "acquisition_robustness_example_same_compound",
+        [e for e in EXPERIMENTS if e[0].startswith("same_")],
+        simulated,
+    )
+
+
+def plot_robustness_examples(agg, path, experiments, simulated=False):
+    """Bar chart of one representative MCES pair per experiment (2 panels per row).
+
+    Examples are selected by joint centrality, never by improvement ranking.
+    Returns (selected example rows, selection audit tables).
+    """
+    nrows = (len(experiments) + 1) // 2
+    fig, axes = plt.subplots(
+        nrows, 2, figsize=(10, 3 * nrows), layout="constrained", squeeze=False
+    )
     selected = []
     audits = []
-    for ax, (exp, title) in zip(axes.flat, EXPERIMENTS):
+    for ax, (exp, title) in zip(axes.flat, experiments):
         sub = agg[(agg.experiment == exp) & (agg.task == "mces")]
         ranked = rank_representative_pairs(sub)
         if ranked.empty:
@@ -1075,13 +1240,6 @@ def plot_robustness(obs, output, simulated=False):
         )
         ax.set_ylabel("Predicted MCES")
         style_axis(ax)
-    pd.DataFrame(selected).to_csv(
-        output / "robustness_selected_examples.csv", index=False
-    )
-    if audits:
-        pd.concat(audits, ignore_index=True).to_csv(
-            output / "robustness_example_selection_audit.csv", index=False
-        )
     fig.legend(
         handles=[Patch(facecolor=c, label=m) for m, c in ROB_COLORS.items()]
         + [Line2D([], [], color="0.2", ls="--", label="True MCES")],
@@ -1093,35 +1251,216 @@ def plot_robustness(obs, output, simulated=False):
         ("SIMULATED — " if simulated else "")
         + "Fixed molecular relationships under changing acquisition conditions"
     )
-    save_figure(fig, output / "acquisition_robustness_example")
+    save_figure(fig, path)
+    return selected, audits
 
 
-def plot_cross_adduct_matrix(models, meta, masks, output, bins=40):
-    """Pool unordered adduct combinations; plot shared-bin probability histograms."""
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    adducts = ["[M+H]+", "[M-H]-", "[M+Na]+"]
-    labels = ["[M+H]+", "[M−H]−", "[M+Na]+"]
+CROSS_ADDUCTS = ["[M+H]+", "[M-H]-", "[M+Na]+"]
+CROSS_ADDUCT_LABELS = ["[M+H]+", "[M−H]−", "[M+Na]+"]
 
-    def normalize(s):
-        return (
-            s.astype(str)
-            .str.replace("−", "-", regex=False)
-            .str.replace(" ", "", regex=False)
-        )
 
-    a = normalize(meta["mces"]["adduct_0"]).to_numpy()
-    b = normalize(meta["mces"]["adduct_1"]).to_numpy()
+def normalize_adduct_label(values):
+    """Adduct strings as used by the cross-adduct matrices (Unicode minus, no spaces)."""
+    return (
+        pd.Series(values)
+        .astype(str)
+        .str.replace("−", "-", regex=False)
+        .str.replace(" ", "", regex=False)
+    )
+
+
+def plot_cross_adduct_matrix(models, meta, masks, output, bins=40, subset_label=None):
+    """Pool unordered adduct combinations; plot shared-bin probability histograms.
+
+    One spectrum pair per molecular pair (the evaluation pair: first spectrum of the
+    first molecule, last spectrum of the second).
+    """
+    a = normalize_adduct_label(meta["mces"]["adduct_0"]).to_numpy()
+    b = normalize_adduct_label(meta["mces"]["adduct_1"]).to_numpy()
     valid = np.asarray(masks["mces"], dtype=bool)
     errors = {
         name: np.abs(res["mces"]["pred"] - res["mces"]["true"])
         for name, res in models.items()
     }
-    valid = valid & np.isin(a, adducts) & np.isin(b, adducts)
+    valid = valid & np.isin(a, CROSS_ADDUCTS) & np.isin(b, CROSS_ADDUCTS)
     for e in errors.values():
         valid &= np.isfinite(e)
+    cells = {}
+    for x in CROSS_ADDUCTS:
+        for y in CROSS_ADDUCTS:
+            mask = valid & (((a == x) & (b == y)) | ((a == y) & (b == x)))
+            cells[x, y] = {name: errors[name][mask] for name in (BASE, META)}
+    draw_cross_adduct_matrix(
+        cells,
+        output,
+        "cross_adduct_mces_error_matrix",
+        "cross_adduct_mces_mae.csv",
+        bins=bins,
+        subset_label=subset_label,
+        ylabel="Fraction of spectrum pairs per bin",
+    )
+
+
+def adduct_aware_combinations(pairs):
+    """Spectrum pairs for the adduct-aware cross-adduct matrix.
+
+    For every molecule, the first spectrum of each adduct in CROSS_ADDUCTS is its
+    representative for that adduct. Each molecular pair then contributes one spectrum
+    pair per combination of the adducts its two molecules have, so a pair of molecules
+    that both have an [M+Na]+ spectrum always reaches the [M+Na]+/[M+Na]+ cell, no
+    matter which spectra the default evaluation pair uses. A spectrum is never paired
+    with itself.
+
+    Returns a DataFrame: pair (row in pairs.pair_distances), spectrum_0, spectrum_1,
+    adduct_0, adduct_1.
+    """
+    df = pairs.df_smiles
+    by_compound = {}
+    for u in df.index:
+        seen = {}
+        for s in df.loc[u, "indexes"]:
+            label = normalize_adduct_label(
+                [safe_value(pairs.original_spectra[int(s)].params.get("adduct"))]
+            ).iloc[0]
+            if label in CROSS_ADDUCTS and label not in seen:
+                seen[label] = int(s)
+        by_compound[int(u)] = list(seen.items())
+    rows = []
+    for k, (u0, u1) in enumerate(pairs.pair_distances[:, :2].astype(int)):
+        for a0, s0 in by_compound.get(int(u0), ()):
+            for a1, s1 in by_compound.get(int(u1), ()):
+                if s0 != s1:
+                    rows.append((k, s0, s1, a0, a1))
+    return pd.DataFrame(
+        rows, columns=["pair", "spectrum_0", "spectrum_1", "adduct_0", "adduct_1"]
+    )
+
+
+@torch.no_grad()
+def adduct_aware_predictions(cfg, model, pairs, combos):
+    """MCES distance predictions for arbitrary spectrum pairs (adduct-aware matrix).
+
+    Same route as cached_pair_predictions: every needed spectrum is encoded once through
+    the dataset's own __getitem__ (one single-spectrum "compound" per spectrum, so the
+    current metadata flags and zeroing apply), then the pair heads run on the cached
+    embeddings. Returns predicted MCES distances in combos order.
+    """
+    ds = make_loader(cfg, pairs).dataset
+    spectra = np.unique(combos[["spectrum_0", "spectrum_1"]].to_numpy().ravel())
+    device = inference_device(cfg)
+    model = model.to(device).eval()
+    batch_size = int(cfg.inference.batch_size)
+    enc = copy.copy(ds)
+    enc.df_smiles = pd.DataFrame({"indexes": [[int(s)] for s in spectra]})
+    col = np.arange(len(spectra), dtype=np.float64).reshape(-1, 1)
+    zeros = np.zeros((len(spectra), 1), dtype=np.float32)
+    enc.data = {
+        "index_unique_0": col,
+        "index_unique_1": col,
+        "ed": zeros,
+        "mces": zeros,
+    }
+    enc.keys = list(enc.data)
+    side0, side1 = [], []
+    for batch in DataLoader(enc, batch_size=batch_size, shuffle=False, num_workers=0):
+        batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
+        *_, emb0, emb1 = model(batch, return_spectrum_output=True)
+        side0.append(emb0)
+        side1.append(emb1)
+    side0, side1 = torch.cat(side0), torch.cat(side1)
+    p0 = np.searchsorted(spectra, combos.spectrum_0.to_numpy())
+    p1 = np.searchsorted(spectra, combos.spectrum_1.to_numpy())
+    parts = []
+    head_batch = max(batch_size, 4096)
+    for start in range(0, len(combos), head_batch):
+        i0 = torch.as_tensor(p0[start : start + head_batch], device=device)
+        i1 = torch.as_tensor(p1[start : start + head_batch], device=device)
+        out = model.compute_from_embeddings(side0[i0], side1[i1])
+        parts.append(out[1].detach().cpu().numpy().reshape(-1))
+    mc = np.concatenate(parts).astype(float) if parts else np.zeros(0)
+    if not cfg.data.use_tanimoto:
+        mc = float(cfg.data.mces20_max_value) * (1 - mc)
+    return mc
+
+
+def plot_adduct_aware_cross_adduct_matrix(*args, **kwargs):
+    """Safe wrapper: a failure in this optional figure is reported, not raised."""
+    try:
+        _plot_adduct_aware_cross_adduct_matrix(*args, **kwargs)
+    except Exception:
+        traceback.print_exc()
+        print("Adduct-aware cross-adduct matrix plot skipped", flush=True)
+
+
+def _plot_adduct_aware_cross_adduct_matrix(
+    combos, predictions, truth, mask, output, bins=40, subset_label=None
+):
+    """Cross-adduct matrix where each cell uses the matching-adduct spectra.
+
+    Errors of the spectrum pairs a molecular pair contributes to one cell are averaged
+    first, so each molecular pair counts once per cell (n = molecular pairs).
+    """
+    order = {a: i for i, a in enumerate(CROSS_ADDUCTS)}
+    df = combos.copy()
+    for name in (BASE, META):
+        df[name] = np.abs(predictions[name] - truth[df.pair.to_numpy()])
+    keep = np.asarray(mask, dtype=bool)[df.pair.to_numpy()]
+    keep &= np.isfinite(df[BASE].to_numpy()) & np.isfinite(df[META].to_numpy())
+    df = df[keep]
+    swap = df.adduct_0.map(order) > df.adduct_1.map(order)
+    df["cell_0"] = np.where(swap, df.adduct_1, df.adduct_0)
+    df["cell_1"] = np.where(swap, df.adduct_0, df.adduct_1)
+    per_pair = df.groupby(["pair", "cell_0", "cell_1"], as_index=False)[
+        [BASE, META]
+    ].mean()
+    cells = {}
+    for x in CROSS_ADDUCTS:
+        for y in CROSS_ADDUCTS:
+            lo, hi = (x, y) if order[x] <= order[y] else (y, x)
+            sub = per_pair[(per_pair.cell_0 == lo) & (per_pair.cell_1 == hi)]
+            cells[x, y] = {name: sub[name].to_numpy() for name in (BASE, META)}
+    label = "Adduct-aware spectrum selection (one spectrum per adduct and molecule)"
+    draw_cross_adduct_matrix(
+        cells,
+        output,
+        "cross_adduct_mces_error_matrix_adduct_aware",
+        "cross_adduct_mces_mae_adduct_aware.csv",
+        bins=bins,
+        subset_label=f"{subset_label}\n{label}" if subset_label else label,
+        ylabel="Fraction of molecular pairs per bin",
+        n_column="n_molecular_pairs",
+        extra_columns={
+            "n_spectrum_pairs": {
+                (x, y): int(
+                    (
+                        ((df.cell_0 == x) & (df.cell_1 == y))
+                        | ((df.cell_0 == y) & (df.cell_1 == x))
+                    ).sum()
+                )
+                for x in CROSS_ADDUCTS
+                for y in CROSS_ADDUCTS
+            }
+        },
+    )
+
+
+def draw_cross_adduct_matrix(
+    cells,
+    output,
+    figure_name,
+    csv_name,
+    bins=40,
+    subset_label=None,
+    ylabel="Fraction of spectrum pairs per bin",
+    n_column="n_pairs",
+    extra_columns=None,
+):
+    """Draw the 3x3 cross-adduct error histograms from per-cell error arrays."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
     maximum = max(
-        (float(e[valid].max()) for e in errors.values() if valid.any()), default=1.0
+        (float(v.max()) for c in cells.values() for v in c.values() if len(v)),
+        default=1.0,
     )
     edges = np.linspace(0, max(maximum, 1.0), int(bins) + 1)
     fig, axes = plt.subplots(
@@ -1129,14 +1468,13 @@ def plot_cross_adduct_matrix(models, meta, masks, output, bins=40):
     )
     colors = {BASE: "#e49b47", META: "#3478aa"}
     rows = []
-    for i, x in enumerate(adducts):
-        for j, y in enumerate(adducts):
+    for i, x in enumerate(CROSS_ADDUCTS):
+        for j, y in enumerate(CROSS_ADDUCTS):
             ax = axes[i, j]
-            mask = valid & (((a == x) & (b == y)) | ((a == y) & (b == x)))
-            n = int(mask.sum())
+            n = len(cells[x, y][BASE])
             maes = {}
             for name in (BASE, META):
-                values = errors[name][mask]
+                values = cells[x, y][name]
                 maes[name] = float(values.mean()) if n else np.nan
                 if n:
                     ax.hist(
@@ -1177,39 +1515,41 @@ def plot_cross_adduct_matrix(models, meta, masks, output, bins=40):
                     0.5, 0.5, "No eligible pairs", transform=ax.transAxes, ha="center"
                 )
             if i == 0:
-                ax.set_title(labels[j], fontweight="bold")
+                ax.set_title(CROSS_ADDUCT_LABELS[j], fontweight="bold")
             if j == 0:
-                ax.set_ylabel(labels[i], fontweight="bold")
+                ax.set_ylabel(CROSS_ADDUCT_LABELS[i], fontweight="bold")
             ax.set_xlim(edges[0], edges[-1])
             ax.grid(axis="y", alpha=0.15)
             ax.set_axisbelow(True)
-            rows.append(
-                {
-                    "adduct_0": x,
-                    "adduct_1": y,
-                    "n_pairs": n,
-                    "baseline_mae": maes[BASE],
-                    "metadata_mae": maes[META],
-                    "mae_improvement": maes[BASE] - maes[META],
-                    "mirrored_cell": i > j,
-                }
-            )
+            row = {
+                "adduct_0": x,
+                "adduct_1": y,
+                n_column: n,
+                "baseline_mae": maes[BASE],
+                "metadata_mae": maes[META],
+                "mae_improvement": maes[BASE] - maes[META],
+                "mirrored_cell": i > j,
+            }
+            for col, values in (extra_columns or {}).items():
+                row[col] = values[x, y]
+            rows.append(row)
     fig.supxlabel("Absolute MCES prediction error")
-    fig.supylabel("Fraction of spectrum pairs per bin")
-    fig.suptitle(
-        "Cross-adduct structural-distance prediction performance", fontweight="bold"
-    )
+    fig.supylabel(ylabel)
+    title = "Cross-adduct structural-distance prediction performance"
+    if subset_label:
+        title += f"\n{subset_label}"
+    fig.suptitle(title, fontweight="bold")
     fig.legend(
         handles=[
             Patch(facecolor=colors[BASE], alpha=0.6, label="Baseline SIMBA"),
             Patch(facecolor=colors[META], alpha=0.6, label="Metadata SIMBA"),
         ],
-        loc="outside lower center",
-        ncol=2,
+        loc="outside right upper",
+        ncol=1,
         frameon=False,
     )
-    pd.DataFrame(rows).to_csv(output / "cross_adduct_mces_mae.csv", index=False)
-    save_figure(fig, output / "cross_adduct_mces_error_matrix")
+    pd.DataFrame(rows).to_csv(output / csv_name, index=False)
+    save_figure(fig, output / figure_name)
 
 
 def run_stratified_inference(cfg: DictConfig):
@@ -1231,18 +1571,62 @@ def run_stratified_inference(cfg: DictConfig):
     pairs = {"ed": ed, "mces": mc}
     meta = {t: metadata_for_pairs(p) for t, p in pairs.items()}
     original = {f: cfg.model.features[f] for f in ALL_FLAGS}
-    try:
-        set_flags(cfg, set())
-        baseline_model = load_model_for_inference(
-            cfg, str(checkpoint_file(cfg, baseline_dir))
+    # Metadata inputs of the metadata checkpoint, taken from the config (e.g. models
+    # trained without ionization method set model.features.use_ion_method=0). Loading
+    # with a flag the checkpoint was not trained with gives a metadata input of the wrong
+    # size, and variants of inputs the model never had are meaningless, so every variant
+    # below is restricted to these flags.
+    model_flags = {f for f in ALL_FLAGS if original[f]}
+    if not model_flags:
+        raise ValueError(
+            "No metadata flags set: pass the metadata model's model.features.use_* flags"
         )
+    print(f"Metadata model inputs: {sorted(model_flags)}", flush=True)
+    try:
+        baseline_model = load_baseline_model(cfg, baseline_dir)
         baseline = infer_variant(cfg, baseline_model, pairs, BASE)
+        # Adduct-aware cross-adduct matrix: one spectrum per adduct and molecule
+        # (analysis.adduct_aware_cross_adduct, default on).
+        adduct_aware = (
+            bool(
+                OmegaConf.select(
+                    cfg, "analysis.adduct_aware_cross_adduct", default=True
+                )
+            )
+            and not cfg.data.use_tanimoto
+        )
+        aa_pred = {}
+        if adduct_aware:
+            try:
+                aa_combos = adduct_aware_combinations(pairs["mces"])
+                print(
+                    f"Adduct-aware cross-adduct matrix: {len(aa_combos):,} spectrum "
+                    f"pairs from {aa_combos.pair.nunique():,} molecular pairs",
+                    flush=True,
+                )
+                aa_pred[BASE] = adduct_aware_predictions(
+                    cfg, baseline_model, pairs["mces"], aa_combos
+                )
+            except Exception:
+                # Optional figure: never let it stop the main analysis.
+                traceback.print_exc()
+                print("Adduct-aware cross-adduct matrix skipped", flush=True)
+                adduct_aware = False
         del baseline_model
-        set_flags(cfg, ALL_FLAGS)
+        set_flags(cfg, model_flags)
         metadata_model = load_model_for_inference(
             cfg, str(checkpoint_file(cfg, metadata_dir))
         )
         full = infer_variant(cfg, metadata_model, pairs, META)
+        if adduct_aware:
+            try:
+                aa_pred[META] = adduct_aware_predictions(
+                    cfg, metadata_model, pairs["mces"], aa_combos
+                )
+            except Exception:
+                traceback.print_exc()
+                print("Adduct-aware cross-adduct matrix skipped", flush=True)
+                adduct_aware = False
         models = {BASE: baseline, META: full}
         masks = shared_masks(models.values(), full)
         overall = tidy_summary(models, masks)
@@ -1255,12 +1639,89 @@ def run_stratified_inference(cfg: DictConfig):
             output,
             bins=int(OmegaConf.select(cfg, "analysis.cross_adduct_bins", default=40)),
         )
+        if adduct_aware:
+            plot_adduct_aware_cross_adduct_matrix(
+                aa_combos,
+                aa_pred,
+                full["mces"]["true"],
+                masks["mces"],
+                output,
+                bins=int(
+                    OmegaConf.select(cfg, "analysis.cross_adduct_bins", default=40)
+                ),
+            )
         overall.to_csv(output / "overall_model_comparison_mae.csv", index=False)
         strata.to_csv(output / "stratified_model_comparison_mae.csv", index=False)
         strata[strata.model == META].to_csv(
             output / "acquisition_regime_mae.csv", index=False
         )
         common.to_csv(output / "common_regime_preservation.csv", index=False)
+
+        # Same comparison restricted to structurally similar pairs (true MCES distance
+        # below analysis.high_similarity_mces, default 10; set <= 0 or null to disable).
+        # Outputs keep their file names, in a subfolder of the output directory.
+        hs_threshold = OmegaConf.select(
+            cfg, "analysis.high_similarity_mces", default=10
+        )
+        hs = None
+        if cfg.data.use_tanimoto:
+            print("High-similarity subset skipped: needs MCES targets", flush=True)
+        elif hs_threshold is not None and float(hs_threshold) > 0:
+            hs_threshold = float(hs_threshold)
+            hs_masks = high_similarity_masks(masks, full, hs_threshold)
+            n_hs = {t: int(m.sum()) for t, m in hs_masks.items()}
+            print(
+                f"High-similarity pairs (MCES < {hs_threshold:g}): {n_hs}", flush=True
+            )
+            if min(n_hs.values()) > 0:
+                hs = {
+                    "threshold": hs_threshold,
+                    "label": f"Structurally similar pairs only (MCES distance < {hs_threshold:g})",
+                    "masks": hs_masks,
+                    "output": output / f"high_similarity_mces_lt{hs_threshold:g}",
+                }
+                hs["output"].mkdir(parents=True, exist_ok=True)
+                hs["overall"] = tidy_summary(models, hs_masks)
+                hs["strata"] = compare_strata(models, meta, hs_masks, min_pairs)
+                hs["common"] = common_regime(models, meta, hs_masks)
+                plot_cross_adduct_matrix(
+                    models,
+                    meta,
+                    hs_masks,
+                    hs["output"],
+                    bins=int(
+                        OmegaConf.select(cfg, "analysis.cross_adduct_bins", default=40)
+                    ),
+                    subset_label=hs["label"],
+                )
+                if adduct_aware:
+                    plot_adduct_aware_cross_adduct_matrix(
+                        aa_combos,
+                        aa_pred,
+                        full["mces"]["true"],
+                        hs_masks["mces"],
+                        hs["output"],
+                        bins=int(
+                            OmegaConf.select(
+                                cfg, "analysis.cross_adduct_bins", default=40
+                            )
+                        ),
+                        subset_label=hs["label"],
+                    )
+                hs["overall"].to_csv(
+                    hs["output"] / "overall_model_comparison_mae.csv", index=False
+                )
+                hs["strata"].to_csv(
+                    hs["output"] / "stratified_model_comparison_mae.csv", index=False
+                )
+                hs["strata"][hs["strata"].model == META].to_csv(
+                    hs["output"] / "acquisition_regime_mae.csv", index=False
+                )
+                hs["common"].to_csv(
+                    hs["output"] / "common_regime_preservation.csv", index=False
+                )
+            else:
+                print("High-similarity subset skipped: no pairs", flush=True)
         if OmegaConf.select(cfg, "analysis.run_robustness", default=True):
             expand = bool(
                 OmegaConf.select(cfg, "analysis.expand_matched_sets", default=True)
@@ -1272,13 +1733,10 @@ def run_stratified_inference(cfg: DictConfig):
             )
             rmeta = {t: robustness_metadata(p, cfg) for t, p in rpairs.items()}
             if expand or cfg.inference.uniformize_testing:
-                set_flags(cfg, set())
-                rbmodel = load_model_for_inference(
-                    cfg, str(checkpoint_file(cfg, baseline_dir))
-                )
+                rbmodel = load_baseline_model(cfg, baseline_dir)
                 rb = infer_variant(cfg, rbmodel, rpairs, "Robustness baseline")
                 del rbmodel
-                set_flags(cfg, ALL_FLAGS)
+                set_flags(cfg, model_flags)
                 rf = infer_variant(cfg, metadata_model, rpairs, "Robustness metadata")
             else:
                 rb, rf = baseline, full
@@ -1289,7 +1747,7 @@ def run_stratified_inference(cfg: DictConfig):
                 rm,
                 rmask,
                 float(OmegaConf.select(cfg, "analysis.ce_similar", default=5)),
-                float(OmegaConf.select(cfg, "analysis.ce_divergent", default=20)),
+                float(OmegaConf.select(cfg, "analysis.ce_divergent", default=100)),
                 float(OmegaConf.select(cfg, "analysis.ce_match", default=5)),
                 output=output,
                 ce_block_width=float(
@@ -1297,11 +1755,19 @@ def run_stratified_inference(cfg: DictConfig):
                 ),
             )
             plot_robustness(obs, output)
+        # Panel d of metadata_conditioning_performance: the leave-one-out comparison
+        # (all metadata vs all metadata minus one field) when it is run, otherwise the
+        # "<field> only" sensitivity analysis.
+        composite_d, composite_title = {}, None
         if OmegaConf.select(cfg, "analysis.run_sensitivity", default=True):
             variants = (
                 [("No metadata", set())]
-                + [(f"{label} only", {flag}) for flag, label in FEATURE_FLAGS]
-                + [("All metadata", ALL_FLAGS)]
+                + [
+                    (f"{label} only", {flag})
+                    for flag, label in FEATURE_FLAGS
+                    if flag in model_flags
+                ]
+                + [("All metadata", model_flags)]
             )
             # Reuse the full result; all sensitivity variants share finite support.
             results = []
@@ -1309,7 +1775,7 @@ def run_stratified_inference(cfg: DictConfig):
                 set_flags(cfg, active)
                 res = (
                     full
-                    if active == ALL_FLAGS
+                    if active == model_flags
                     else infer_variant(cfg, metadata_model, pairs, label)
                 )
                 results.append((label, active, res))
@@ -1320,20 +1786,33 @@ def run_stratified_inference(cfg: DictConfig):
             sensitivity.to_csv(
                 output / "metadata_flag_sensitivity_mae.csv", index=False
             )
-            plot_composite(overall, strata, common, sensitivity, output)
+            composite_d = {"main": sensitivity}
+            if hs is not None:
+                hs_smasks = {t: smasks[t] & hs["masks"][t] for t in smasks}
+                hs_sens = pd.DataFrame(
+                    [sensitivity_row(lab, r, hs_smasks, a) for lab, a, r in results]
+                )
+                hs_sens.to_csv(
+                    hs["output"] / "metadata_flag_sensitivity_mae.csv", index=False
+                )
+                composite_d["hs"] = hs_sens
+            composite_title = "Metadata category sensitivity analysis"
         if OmegaConf.select(cfg, "analysis.run_leave_one_out", default=True):
             # Preserve the existing leave-one-out analysis.
             removals = [
                 ("All metadata", set()),
                 ("Without polarity + adduct", {"use_ion_mode", "use_adduct"}),
                 ("Without adduct", {"use_adduct"}),
+                ("Without polarity", {"use_ion_mode"}),
                 ("Without CE", {"use_ce"}),
                 ("Without activation", {"use_ion_activation"}),
                 ("Without ionization", {"use_ion_method"}),
             ]
+            # Only removals of inputs the model has (all of them, for combined removals).
+            removals = [(lab, r) for lab, r in removals if r <= model_flags]
             loo = []
             for label, removed in removals:
-                active = ALL_FLAGS - removed
+                active = model_flags - removed
                 set_flags(cfg, active)
                 res = (
                     full
@@ -1348,11 +1827,53 @@ def run_stratified_inference(cfg: DictConfig):
             for t in ("mces", "ed"):
                 leave[f"{t}_delta_mae"] = leave[f"{t}_mae"] - leave[f"{t}_mae"].iloc[0]
             leave.to_csv(output / "metadata_leave_one_out_mae.csv", index=False)
+            composite_d = {"main": leave}
+            composite_title = "Leave-one-out metadata sensitivity"
             fig, ax = plt.subplots(figsize=(11, 4), layout="constrained")
             plot_sensitivity(
                 ax, leave, letter="", title="Leave-one-out metadata sensitivity"
             )
             save_figure(fig, output / "metadata_leave_one_out_mae")
+            if hs is not None:
+                hs_lmasks = {t: lmasks[t] & hs["masks"][t] for t in lmasks}
+                hs_leave = pd.DataFrame(
+                    [sensitivity_row(lab, r, hs_lmasks, a) for lab, a, r in loo]
+                )
+                for t in ("mces", "ed"):
+                    hs_leave[f"{t}_delta_mae"] = (
+                        hs_leave[f"{t}_mae"] - hs_leave[f"{t}_mae"].iloc[0]
+                    )
+                hs_leave.to_csv(
+                    hs["output"] / "metadata_leave_one_out_mae.csv", index=False
+                )
+                composite_d["hs"] = hs_leave
+                fig, ax = plt.subplots(figsize=(11, 4), layout="constrained")
+                plot_sensitivity(
+                    ax,
+                    hs_leave,
+                    letter="",
+                    title=f"Leave-one-out metadata sensitivity — {hs['label']}",
+                )
+                save_figure(fig, hs["output"] / "metadata_leave_one_out_mae")
+        if "main" in composite_d:
+            plot_composite(
+                overall,
+                strata,
+                common,
+                composite_d["main"],
+                output,
+                sensitivity_title=composite_title,
+            )
+        if hs is not None and "hs" in composite_d:
+            plot_composite(
+                hs["overall"],
+                hs["strata"],
+                hs["common"],
+                composite_d["hs"],
+                hs["output"],
+                subset_label=hs["label"],
+                sensitivity_title=composite_title,
+            )
         print(f"Saved results to {output}", flush=True)
         m = summarize(full, masks)
         return {

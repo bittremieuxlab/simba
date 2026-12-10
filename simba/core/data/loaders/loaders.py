@@ -8,6 +8,7 @@ from tqdm import tqdm
 
 from simba.core.chemistry import chem_utils
 from simba.core.chemistry.scaffolds import MurckoScaffold
+from simba.core.data.encoding import raw_ce_from_params
 from simba.core.data.loaders.nist_loader import NistLoader
 from simba.core.data.preprocessor import PreprocessingUtils
 from simba.core.data.spectrum import SpectrumExt
@@ -459,7 +460,8 @@ class LoadData:
         else:
             adduct = None
 
-        ce = params["ce"] if "ce" in params else None
+        # CE may be under "ce" or "collision_energy"; kept raw, parsed when encoded.
+        ce = raw_ce_from_params(params)
         ia = params["ion_activation"] if "ion_activation" in params else None
         im = params["ionization_method"] if "ionization_method" in params else None
 

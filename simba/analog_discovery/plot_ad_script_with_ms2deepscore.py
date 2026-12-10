@@ -13,10 +13,8 @@ from rdkit import Chem
 # =============================================================================
 
 sufix = "_unique_compounds"
-
-SIMBA_MODCOS_PICKLE = (
-    f"/data/simba_files_/analog_discovery_simba_modified_cosine_results_tf{sufix}.pkl"
-)
+sufix_simba = "__20261120"
+SIMBA_MODCOS_PICKLE = f"/data/simba_files_/analog_discovery_simba_modified_cosine_results_tf{sufix_simba}.pkl"
 
 MS2DEEPSCORE_PICKLE = (
     f"/data/simba_files_/analog_discovery_ms2deepscore_results_tf{sufix}.pkl"

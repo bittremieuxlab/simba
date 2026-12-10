@@ -8,6 +8,7 @@ from simba.analog_discovery.fc_layers_analog_discovery import (
     FcLayerAnalogDiscovery,
 )
 from simba.core.data.datasets.encoder_dataset_builder import prepare_encoder_dataset
+from simba.core.data.encoding import adduct_options_from_cfg, ce_options_from_cfg
 from simba.core.models.similarity_models import (
     EmbeddingExtractor,
     SimilarityModelMultitask,
@@ -75,6 +76,10 @@ class Simba:
             use_ion_activation=self.config.model.features.use_ion_activation,
             use_ion_method=self.config.model.features.use_ion_method,
             use_ion_mode=self.config.model.features.use_ion_mode,
+            adduct_unknown_token=adduct_options_from_cfg(self.config)[
+                "adduct_unknown_token"
+            ],
+            use_adduct_mass=adduct_options_from_cfg(self.config)["use_adduct_mass"],
         )
         model.eval()
 
@@ -160,9 +165,13 @@ class Simba:
         transformer_context = int(self.config.model.transformer.context_length)
         batch_size = self.config.training.batch_size
 
+        adduct_options = adduct_options_from_cfg(self.config)
         dataset = prepare_encoder_dataset(
             spectrums,
             max_num_peaks=transformer_context,
+            normalize_adduct_names=adduct_options["normalize_adduct_names"],
+            adduct_unknown_token=adduct_options["adduct_unknown_token"],
+            **ce_options_from_cfg(self.config),
         )
         dataloader = DataLoader(dataset, batch_size=batch_size, num_workers=0)
         return dataloader
